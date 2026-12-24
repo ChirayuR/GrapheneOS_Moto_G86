@@ -39,3 +39,7 @@ python3 -B -m unittest discover -s tests -v
 ## Contributing
 
 Useful contributions include a reproducible public build, kernel support for GrapheneOS SELinux flags, and evidence for hardware behavior on this exact SKU. In an issue, include the source revision, model variant, build type, expected behavior and observed result. Redact serial numbers, IMEIs, account names and network identifiers. Do not upload raw logs, firmware dumps or keys.
+
+## License
+
+Copyright 2026 ChirayuR. Licensed under the [Apache License 2.0](LICENSE).
