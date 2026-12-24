@@ -1,0 +1,6 @@
+// Values from the stock 50-16 product overlay. See res/values/config.xml.
+runtime_resource_overlay {
+    name: "NiceFrameworkOverlay",
+    product_specific: true,
+    sdk_version: "current",
+}

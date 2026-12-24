@@ -1,0 +1,5 @@
+vintf_compatibility_matrix {
+    name: "compatibility_matrix.nice.xml",
+    system_ext_specific: true,
+    srcs: ["compatibility_matrix.nice.xml"],
+}
