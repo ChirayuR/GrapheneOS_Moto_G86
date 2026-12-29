@@ -2,9 +2,17 @@
 
 An experimental Android 17 framework target for the **Motorola Moto G86 Power 5G, XT2527-5 RETIN**, codename `nice`, MediaTek MT6878. Independent work with no affiliation to GrapheneOS or Motorola.
 
-**First boot reached setup on one handset.** On 24 December 2026, the tester completed setup on a private C477 userdebug build and saw the kernel hardening warning described below. The public source removes the developer's ADB trust configuration. That change has passed host tests but has not been rebuilt or booted.
+## Platform and device sources
 
-## What works and what needs testing
+The [GrapheneOS manifest fork](https://github.com/ChirayuR/platform_manifest) tracks the upstream Android projects. This repository holds the Moto G86 Power 5G device configuration, test results and issue tracker.
+
+For [experimental build 2026122900](https://github.com/ChirayuR/GrapheneOS_Moto_G86/releases/tag/experimental-2026122900), use the [Moto source branch](https://github.com/ChirayuR/GrapheneOS_Moto_G86/tree/experimental-2026122900-source) together with [manifest tag 2026121600](https://github.com/ChirayuR/platform_manifest/tree/2026121600). The two numbers identify the device build and its upstream base, respectively.
+
+## C477 prototype on `main`
+
+**First boot reached setup on one handset.** On 24 December 2026, the tester completed setup on a private C477 userdebug build and saw the kernel hardening warning described below. The C477 source on this branch removes the developer's ADB trust configuration. That change passed host tests.
+
+### What works and what needs testing on C477
 
 | Area | Evidence |
 | --- | --- |
@@ -26,7 +34,7 @@ The kernel warning affects app hardening such as dynamic code loading and ptrace
 - [Synthetic tests](tests) exercise the reader and image checks without a phone, firmware or SDK.
 - [Build notes](BUILD.md) record the upstream revision, targets and differences from the prototype.
 
-There are no flashable downloads. This project does not ship vendor firmware, proprietary apps, a kernel, signing keys, partition assembly tools or a flashing script. The three framework images alone cannot install the port.
+The C477 prototype has no flashable download. The three framework images alone cannot install the port. See the experimental release above for the separate test package and its requirements.
 
 ## Run the host tests
 
