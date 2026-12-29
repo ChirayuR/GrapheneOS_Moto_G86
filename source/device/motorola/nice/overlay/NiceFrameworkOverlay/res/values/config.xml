@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- XT2527 nice, 1220 x 2712 panel. Values from the stock 50-16 product overlay. Untested. -->
+<resources>
+    <bool name="config_supportsPeakRefreshRateInDimLight">true</bool>
+    <!-- x, y, radius in native panel pixels -->
+    <integer-array name="config_udfps_sensor_props" translatable="false">
+        <item>610</item>
+        <item>2436</item>
+        <item>101</item>
+    </integer-array>
+    <!-- native panel pixels, origin at the top centre -->
+    <string name="config_mainBuiltInDisplayCutout" translatable="false">M -45,0 L 45,0 L 45,125 L -45,125 Z</string>
+    <dimen name="status_bar_height_portrait">125px</dimen>
+    <!-- Stock nice 50-16 SystemUI corner inset, native panel pixels. -->
+    <dimen name="rounded_corner_content_padding">35px</dimen>
+    <!-- framework default follows portrait, which would be 125px in landscape too -->
+    <dimen name="status_bar_height_landscape">28dp</dimen>
+    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
+    <string name="config_defaultQrCodeComponent" translatable="false">app.nice.camera/app.grapheneos.camera.ui.activities.QrTile</string>
+</resources>

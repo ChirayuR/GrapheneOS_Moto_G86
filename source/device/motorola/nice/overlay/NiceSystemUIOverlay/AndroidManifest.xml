@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.nice.overlay.systemui">
+    <overlay android:targetPackage="com.android.systemui"
+        android:isStatic="true" android:priority="1" />
+    <application android:hasCode="false" />
+</manifest>

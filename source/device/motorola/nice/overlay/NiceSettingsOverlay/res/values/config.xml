@@ -1,0 +1,4 @@
+<resources>
+    <!-- Let Settings check the advertised modes. Keep adaptive rate policy intact. -->
+    <bool name="config_show_smooth_display">true</bool>
+</resources>

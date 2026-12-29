@@ -1,0 +1,13 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 6f90bbc..97bbd1e 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -45,7 +45,7 @@ android {
+     namespace = "app.grapheneos.camera"
+ 
+     defaultConfig {
+-        applicationId = "app.grapheneos.camera"
++        applicationId = "app.nice.camera"
+         minSdk = 29
+         targetSdk = 37
+         versionCode = 95

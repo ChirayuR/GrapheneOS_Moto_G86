@@ -1,0 +1,3534 @@
+diff --git a/frameworks/base/core/java/android/hardware/fingerprint/IUdfpsOverlayControllerCallback.aidl b/frameworks/base/core/java/android/hardware/fingerprint/IUdfpsOverlayControllerCallback.aidl
+index 51ada29..7229993 100644
+--- a/frameworks/base/core/java/android/hardware/fingerprint/IUdfpsOverlayControllerCallback.aidl
++++ b/frameworks/base/core/java/android/hardware/fingerprint/IUdfpsOverlayControllerCallback.aidl
+@@ -15,10 +15,18 @@
+  */
+ package android.hardware.fingerprint;
+ 
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback;
++
+ /**
+  * @hide
+  */
+ oneway interface IUdfpsOverlayControllerCallback {
+     // Notify system_server if the user cancels a UDFPS-related operation (enroll, auth)
+     void onUserCanceled();
++
++    // Switches the light under the finger on. The callback is told once it is on.
++    void enableUdfpsHbm(IUdfpsRefreshRateRequestCallback callback);
++
++    // Switches it off again.
++    void disableUdfpsHbm(IUdfpsRefreshRateRequestCallback callback);
+ }
+diff --git a/frameworks/base/core/java/android/os/BatteryManager.java b/frameworks/base/core/java/android/os/BatteryManager.java
+index c845601..76f49d2 100644
+--- a/frameworks/base/core/java/android/os/BatteryManager.java
++++ b/frameworks/base/core/java/android/os/BatteryManager.java
+@@ -682,6 +682,11 @@ public class BatteryManager {
+     @Hide
+     public static final int BATTERY_PROPERTY_PLUGGED_TYPE = 24;
+ 
++    /** Wired plug type for a currently charging nice TurboPower connection, otherwise none. */
++    @RequiresPermission(permission.BATTERY_STATS)
++    @Hide
++    public static final int BATTERY_PROPERTY_NICE_TURBO_PLUG = 0x4e494345;
++
+     private final Object mCacheLock = new Object();
+     private static final long CACHE_TIMEOUT_MS = 150;
+     private final Context mContext;
+diff --git a/frameworks/base/core/java/android/provider/Settings.java b/frameworks/base/core/java/android/provider/Settings.java
+index 2d92135..5c6d840 100644
+--- a/frameworks/base/core/java/android/provider/Settings.java
++++ b/frameworks/base/core/java/android/provider/Settings.java
+@@ -5581,6 +5581,15 @@ public final class Settings {
+         @Readable
+         public static final String PEAK_REFRESH_RATE = "peak_refresh_rate";
+ 
++        /**
++         * Whether to hold the highest refresh rate in dim light too, where a lower one would
++         * prevent flicker. 1 is on. Only used if {@link #PEAK_REFRESH_RATE} is the highest rate
++         * and the device supports it.
++         */
++        @Hide
++        public static final String KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT =
++                "keep_peak_refresh_rate_in_dim_light";
++
+         /**
+          * Control lock behavior on fold
+          *
+diff --git a/frameworks/base/core/res/res/values/config.xml b/frameworks/base/core/res/res/values/config.xml
+index 2ae4c19..789b36e 100644
+--- a/frameworks/base/core/res/res/values/config.xml
++++ b/frameworks/base/core/res/res/values/config.xml
+@@ -3648,6 +3648,13 @@
+     -->
+     <bool name="config_enableSelfKillRecoveryBetweenInternalDisplays">false</bool>
+ 
++    <!-- When true, the panel has its own light for the optical under-display fingerprint sensor,
++         switched through the Motorola panel service. -->
++    <bool name="config_udfps_local_hbm_supported" translatable="false">false</bool>
++
++    <!-- The refresh rate that light needs, 0 for any. -->
++    <integer name="config_udfps_local_hbm_fix_refresh_rate" translatable="false">0</integer>
++
+     <!-- When true, udfps vote is ignored. This feature is disabled by default. -->
+     <bool name="config_ignoreUdfpsVote">false</bool>
+ 
+@@ -6246,6 +6253,10 @@
+          If non-positive, then the refresh rate is unchanged even if thresholds are configured. -->
+     <integer name="config_defaultRefreshRateInZone">0</integer>
+ 
++    <!-- Whether the user may choose to hold the highest refresh rate in the zone above as well.
++         Settings then offers three choices in place of the smooth display switch. -->
++    <bool name="config_supportsPeakRefreshRateInDimLight">false</bool>
++
+     <!-- The display uses different gamma curves for different refresh rates. It's hard for panel
+          vendors to tune the curves to have exact same brightness for different refresh rate. So
+          flicker could be observed at switch time. The issue can be observed on the screen with
+diff --git a/frameworks/base/core/res/res/values/symbols.xml b/frameworks/base/core/res/res/values/symbols.xml
+index bb0a618..d92dfee 100644
+--- a/frameworks/base/core/res/res/values/symbols.xml
++++ b/frameworks/base/core/res/res/values/symbols.xml
+@@ -470,6 +470,8 @@
+   <java-symbol type="bool" name="config_allowPresentationOnInternalDisplay" />
+   <java-symbol type="bool" name="config_enableSelfKillRecoveryBetweenInternalDisplays" />
+   <java-symbol type="bool" name="config_ignoreUdfpsVote" />
++  <java-symbol type="bool" name="config_udfps_local_hbm_supported" />
++  <java-symbol type="integer" name="config_udfps_local_hbm_fix_refresh_rate" />
+   <java-symbol type="bool" name="config_enableProximityService" />
+   <java-symbol type="bool" name="config_enableVirtualDeviceManager" />
+   <java-symbol type="array" name="config_localPrivateDisplayPorts" />
+@@ -4894,6 +4896,7 @@
+   <java-symbol type="bool" name="config_external_display_auto_enable" />
+   <java-symbol type="bool" name="config_refreshRateSynchronizationEnabled" />
+   <java-symbol type="integer" name="config_defaultRefreshRateInZone" />
++  <java-symbol type="bool" name="config_supportsPeakRefreshRateInDimLight" />
+   <java-symbol type="array" name="config_brightnessThresholdsOfPeakRefreshRate" />
+   <java-symbol type="array" name="config_ambientThresholdsOfPeakRefreshRate" />
+   <java-symbol type="integer" name="config_defaultRefreshRateInHbmSunlight" />
+diff --git a/frameworks/base/packages/SettingsProvider/src/android/provider/settings/validators/SystemSettingsValidators.java b/frameworks/base/packages/SettingsProvider/src/android/provider/settings/validators/SystemSettingsValidators.java
+index e6d9076..1c58d7c 100644
+--- a/frameworks/base/packages/SettingsProvider/src/android/provider/settings/validators/SystemSettingsValidators.java
++++ b/frameworks/base/packages/SettingsProvider/src/android/provider/settings/validators/SystemSettingsValidators.java
+@@ -274,6 +274,7 @@ public class SystemSettingsValidators {
+         VALIDATORS.put(System.SCREEN_FLASH_NOTIFICATION_COLOR, ANY_INTEGER_VALIDATOR);
+         VALIDATORS.put(System.PEAK_REFRESH_RATE, NON_NEGATIVE_FLOAT_VALIDATOR);
+         VALIDATORS.put(System.MIN_REFRESH_RATE, NON_NEGATIVE_FLOAT_VALIDATOR);
++        VALIDATORS.put(System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, BOOLEAN_VALIDATOR);
+         VALIDATORS.put(System.NOTIFICATION_COOLDOWN_ENABLED, BOOLEAN_VALIDATOR);
+         VALIDATORS.put(System.NOTIFICATION_COOLDOWN_ALL, BOOLEAN_VALIDATOR);
+         VALIDATORS.put(System.NOTIFICATION_COOLDOWN_VIBRATE_UNLOCKED, BOOLEAN_VALIDATOR);
+diff --git a/frameworks/base/packages/SettingsProvider/test/src/android/provider/SettingsBackupTest.java b/frameworks/base/packages/SettingsProvider/test/src/android/provider/SettingsBackupTest.java
+index 7cb945b..d8172f9 100644
+--- a/frameworks/base/packages/SettingsProvider/test/src/android/provider/SettingsBackupTest.java
++++ b/frameworks/base/packages/SettingsProvider/test/src/android/provider/SettingsBackupTest.java
+@@ -934,6 +934,7 @@ public class SettingsBackupTest {
+                         Settings.System.DEFAULT_DEVICE_FONT_SCALE, // Non configurable
+                         Settings.System.HIDE_ROTATION_LOCK_TOGGLE_FOR_ACCESSIBILITY,
+                         Settings.System.INPUT_GAIN_INDEX_SETTINGS,
++                        Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, // depends on the panel
+                         // candidate for backup?
+                         Settings.System.LOCKSCREEN_DISABLED, // ?
+                         Settings.System.MEDIA_BUTTON_RECEIVER, // candidate for backup?
+diff --git a/frameworks/base/packages/SystemUI/pods/auth/biometrics/fingerprint/udfps/src/main/controller/PhoneUdfpsController.java b/frameworks/base/packages/SystemUI/pods/auth/biometrics/fingerprint/udfps/src/main/controller/PhoneUdfpsController.java
+index 41da74d..9368fa5 100644
+--- a/frameworks/base/packages/SystemUI/pods/auth/biometrics/fingerprint/udfps/src/main/controller/PhoneUdfpsController.java
++++ b/frameworks/base/packages/SystemUI/pods/auth/biometrics/fingerprint/udfps/src/main/controller/PhoneUdfpsController.java
+@@ -44,6 +44,7 @@ import android.hardware.fingerprint.FingerprintSensorProperties;
+ import android.hardware.fingerprint.FingerprintSensorPropertiesInternal;
+ import android.hardware.fingerprint.IUdfpsOverlayController;
+ import android.hardware.fingerprint.IUdfpsOverlayControllerCallback;
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback;
+ import android.hardware.input.InputManager;
+ import android.os.Build;
+ import android.os.CancellationSignal;
+@@ -234,6 +235,12 @@ public class PhoneUdfpsController implements UdfpsController {
+     private final Handler mUdfpsUiHandler;
+     @NonNull private final Handler mMainHandler;
+     private final boolean mIgnoreRefreshRate;
++    // The panel has its own light for the sensor. The finger is reported once it is on.
++    private final boolean mLocalHbm;
++    private final int mPointerDownDelay;
++    private final int mAodPointerDownDelay;
++    @Nullable private Runnable mFingerDownRunnable;
++    @Nullable private IUdfpsRefreshRateRequestCallback mLocalHbmRequest;
+     private final KeyguardTransitionInteractor mKeyguardTransitionInteractor;
+ 
+     // Currently the UdfpsController supports a single UDFPS sensor. If devices have multiple
+@@ -277,6 +284,8 @@ public class PhoneUdfpsController implements UdfpsController {
+     private boolean mScreenOn;
+     private Runnable mAodInterruptRunnable;
+     private boolean mOnFingerDown;
++    // A touch can end before the panel is ready. Track what FingerprintManager received.
++    private boolean mPointerDownSent;
+     private boolean mAttemptedToDismissKeyguard;
+     private final Set<UdfpsController.Callback> mCallbacks = new HashSet<>();
+ 
+@@ -758,6 +767,12 @@ public class PhoneUdfpsController implements UdfpsController {
+         mUserActivityNotifier = userActivityNotifier;
+         mIgnoreRefreshRate = mContext.getResources()
+                 .getBoolean(R.bool.config_ignoreUdfpsVote);
++        mLocalHbm = mContext.getResources()
++                .getBoolean(R.bool.config_udfps_local_hbm_supported);
++        mPointerDownDelay = UdfpsControllerOverlay.getPointerDownDelay(
++                mContext.getResources(), /* isAod= */ false);
++        mAodPointerDownDelay = UdfpsControllerOverlay.getPointerDownDelay(
++                mContext.getResources(), /* isAod= */ true);
+         // The fingerprint manager is queried for UDFPS before this class is constructed, so the
+         // fingerprint manager should never be null.
+         mFingerprintManager = checkNotNull(fingerprintManager);
+@@ -951,10 +966,37 @@ public class PhoneUdfpsController implements UdfpsController {
+         mOrientationListener.disable();
+     }
+ 
++    private void enableLocalHbm(Runnable fingerDown) {
++        if (!mIgnoreRefreshRate) mUdfpsDisplayMode.enable(null);
++        mFingerDownRunnable = fingerDown;
++        mLocalHbmRequest = new IUdfpsRefreshRateRequestCallback.Stub() {
++            @Override
++            public void onRequestEnabled(int displayId) {
++                mMainHandler.postDelayed(() -> {
++                    if (mFingerDownRunnable != fingerDown) return; // lifted since, or already sent
++                    mFingerDownRunnable = null;
++                    fingerDown.run();
++                }, mStatusBarStateController.isDozing() ? mAodPointerDownDelay : mPointerDownDelay);
++            }
++
++            @Override
++            public void onRequestDisabled(int displayId) {}
++
++            @Override
++            public void onAuthenticationPossible(int displayId, boolean isPossible) {}
++        };
++        mOverlay.enableUdfpsHbm(mLocalHbmRequest);
++    }
++
+     private void unconfigureDisplay() {
+         if (!isOptical()) {
+             return;
+         }
++        mFingerDownRunnable = null;
++        if (mLocalHbmRequest != null && mOverlay != null) {
++            mOverlay.disableUdfpsHbm(mLocalHbmRequest);
++            mLocalHbmRequest = null;
++        }
+         if (mUdfpsDisplayMode != null) {
+             mUdfpsDisplayMode.disable(null);
+         }
+@@ -1142,6 +1184,11 @@ public class PhoneUdfpsController implements UdfpsController {
+                     + " current: " + mOverlay.getRequestId());
+             return;
+         }
++        if (mLocalHbmRequest != null) {
++            Log.w(TAG, "Light already requested, don't finger down again");
++            mOnFingerDown = true;
++            return;
++        }
+         if (isOptical()) {
+             mLatencyTracker.onActionStart(ACTION_UDFPS_ILLUMINATE);
+         }
+@@ -1160,12 +1207,23 @@ public class PhoneUdfpsController implements UdfpsController {
+             mDeviceEntryFaceAuthInteractor.onUdfpsSensorTouched();
+         }
+         mOnFingerDown = true;
+-        mFingerprintManager.onPointerDown(requestId, mSensorProps.sensorId, pointerId, x, y,
+-                minor, major, orientation, time, gestureStart, isAod);
+-        Trace.endAsyncSection("UdfpsController.e2e.onPointerDown", 0);
++        final Runnable pointerDown = () -> {
++            mFingerprintManager.onPointerDown(requestId, mSensorProps.sensorId, pointerId, x, y,
++                    minor, major, orientation, time, gestureStart, isAod);
++            mPointerDownSent = true;
++            Trace.endAsyncSection("UdfpsController.e2e.onPointerDown", 0);
++        };
+ 
+         final View view = mOverlay.getTouchOverlay();
+-        if (view != null && isOptical()) {
++        if (mLocalHbm && isOptical()) {
++            enableLocalHbm(() -> {
++                pointerDown.run();
++                if (view != null) dispatchOnUiReady(requestId);
++            });
++        } else {
++            pointerDown.run();
++        }
++        if (view != null && isOptical() && !mLocalHbm) {
+             if (mIgnoreRefreshRate) {
+                 dispatchOnUiReady(requestId);
+             } else {
+@@ -1209,14 +1267,18 @@ public class PhoneUdfpsController implements UdfpsController {
+         mActivePointerId = MotionEvent.INVALID_POINTER_ID;
+         mAcquiredReceived = false;
+         if (mOnFingerDown) {
+-            mFingerprintManager.onPointerUp(requestId, mSensorProps.sensorId, pointerId, x,
+-                    y, minor, major, orientation, time, gestureStart, isAod);
++            // Acquisition can clear a pending runnable without sending the down.
++            if (mPointerDownSent) {
++                mFingerprintManager.onPointerUp(requestId, mSensorProps.sensorId, pointerId, x,
++                        y, minor, major, orientation, time, gestureStart, isAod);
++            }
+             if (isOptical()) {
+                 for (Callback cb : mCallbacks) {
+                     cb.onFingerUp();
+                 }
+             }
+         }
++        mPointerDownSent = false;
+         mOnFingerDown = false;
+         unconfigureDisplay();
+         cancelAodSendFingerUpAction();
+diff --git a/frameworks/base/packages/SystemUI/res/values/integers.xml b/frameworks/base/packages/SystemUI/res/values/integers.xml
+index cd8866b..558e2ec 100644
+--- a/frameworks/base/packages/SystemUI/res/values/integers.xml
++++ b/frameworks/base/packages/SystemUI/res/values/integers.xml
+@@ -46,4 +46,8 @@
+ 
+     <!-- The duration of the glanceable hub edit mode transition, in milliseconds -->
+     <integer name="hub_edit_mode_transition_duration_ms">1000</integer>
++
++    <!-- Milliseconds between the light under the finger and the finger-down for the sensor -->
++    <integer name="udfps_pointer_down_delay">0</integer>
++    <integer name="udfps_aod_pointer_down_delay">0</integer>
+ </resources>
+\ No newline at end of file
+diff --git a/frameworks/base/packages/SystemUI/res/values/strings.xml b/frameworks/base/packages/SystemUI/res/values/strings.xml
+index dd73ea1..eff4e25 100644
+--- a/frameworks/base/packages/SystemUI/res/values/strings.xml
++++ b/frameworks/base/packages/SystemUI/res/values/strings.xml
+@@ -1760,6 +1760,10 @@
+     <!-- Indication on the keyguard that is shown when the device is charging rapidly. Should match keyguard_plugged_in_charging_fast [CHAR LIMIT=50]-->
+     <string name="keyguard_indication_charging_time_fast"><xliff:g id="percentage">%2$s</xliff:g> • Charging rapidly • Full in <xliff:g id="charging_time_left" example="4 hr, 2 min">%1$s</xliff:g></string>
+ 
++    <!-- Wired charger class reported by the driver. Keep the level and any Android time estimate. -->
++    <string name="keyguard_indication_nice_turbo"><xliff:g id="percentage">%s</xliff:g> • TurboPower connected</string>
++    <string name="keyguard_indication_nice_turbo_time"><xliff:g id="percentage">%2$s</xliff:g> • TurboPower connected • Full in <xliff:g id="charging_time_left">%1$s</xliff:g></string>
++
+     <!-- Indication on the keyguard that is shown when the device is charging slowly. Should match keyguard_plugged_in_charging_slowly [CHAR LIMIT=50]-->
+     <string name="keyguard_indication_charging_time_slowly"><xliff:g id="percentage">%2$s</xliff:g> • Charging slowly • Full in <xliff:g id="charging_time_left" example="4 hr, 2 min">%1$s</xliff:g></string>
+ 
+diff --git a/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt b/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
+index 0122cbc..ab523d0 100644
+--- a/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
++++ b/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
+@@ -18,6 +18,7 @@ package com.android.systemui.biometrics
+ 
+ import android.annotation.SuppressLint
+ import android.annotation.UiThread
++import android.content.res.Resources
+ import android.graphics.PixelFormat
+ import android.graphics.Rect
+ import android.hardware.biometrics.BiometricRequestConstants.REASON_AUTH_BP
+@@ -27,6 +28,7 @@ import android.hardware.biometrics.BiometricRequestConstants.REASON_ENROLL_FIND_
+ import android.hardware.biometrics.BiometricRequestConstants.RequestReason
+ import android.hardware.fingerprint.FingerprintSensorProperties.TYPE_UDFPS_ULTRASONIC
+ import android.hardware.fingerprint.IUdfpsOverlayControllerCallback
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+@@ -104,6 +106,17 @@ constructor(
+     @UdfpsUiThread private val udfpsUiHandler: Handler,
+     @Main private val mainHandler: Handler,
+ ) {
++    companion object {
++        /** Read the panel's overlayable delays in the module that owns SystemUI resources. */
++        @JvmStatic
++        fun getPointerDownDelay(resources: Resources, isAod: Boolean): Int {
++            val delayId =
++                if (isAod) R.integer.udfps_aod_pointer_down_delay
++                else R.integer.udfps_pointer_down_delay
++            return resources.getInteger(delayId)
++        }
++    }
++
+     private val currentStateUpdatedToOffAodDozingOrDreaming: Flow<Unit> =
+         merge(
+             transitionInteractor.currentKeyguardState
+@@ -366,6 +379,24 @@ constructor(
+         }
+     }
+ 
++    /** Asks for the light under the finger. */
++    fun enableUdfpsHbm(callback: IUdfpsRefreshRateRequestCallback) {
++        try {
++            controllerCallback.enableUdfpsHbm(callback)
++        } catch (e: RemoteException) {
++            Log.e(TAG, "Remote exception", e)
++        }
++    }
++
++    /** Ends the light under the finger. */
++    fun disableUdfpsHbm(callback: IUdfpsRefreshRateRequestCallback) {
++        try {
++            controllerCallback.disableUdfpsHbm(callback)
++        } catch (e: RemoteException) {
++            Log.e(TAG, "Remote exception", e)
++        }
++    }
++
+     /** Checks if the id is relevant for this overlay. */
+     fun matchesRequestId(id: Long): Boolean = requestId == -1L || requestId == id
+ 
+diff --git a/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsShell.kt b/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsShell.kt
+index 17c07b5..28251ed 100644
+--- a/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsShell.kt
++++ b/frameworks/base/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsShell.kt
+@@ -26,6 +26,7 @@ import android.hardware.biometrics.BiometricRequestConstants.REASON_ENROLL_ENROL
+ import android.hardware.biometrics.BiometricRequestConstants.REASON_ENROLL_FIND_SENSOR
+ import android.hardware.biometrics.BiometricRequestConstants.REASON_UNKNOWN
+ import android.hardware.fingerprint.IUdfpsOverlayControllerCallback
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback
+ import android.util.Log
+ import android.view.LayoutInflater
+ import android.view.MotionEvent
+@@ -128,6 +129,10 @@ class UdfpsShell @Inject constructor(commandRegistry: CommandRegistry) : Command
+                 override fun onUserCanceled() {
+                     Log.e(TAG, "User cancelled")
+                 }
++
++                override fun enableUdfpsHbm(callback: IUdfpsRefreshRateRequestCallback?) {}
++
++                override fun disableUdfpsHbm(callback: IUdfpsRefreshRateRequestCallback?) {}
+             }
+         )
+     }
+diff --git a/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index ba4c786..b456ee7 100644
+--- a/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -69,10 +69,13 @@ import android.ext.power.BatteryChargeLimit;
+ import android.graphics.Color;
+ import android.hardware.biometrics.BiometricSourceType;
+ import android.os.BatteryManager;
++import android.os.Build;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.Message;
++import android.os.PowerManager;
+ import android.os.RemoteException;
++import android.os.SystemClock;
+ import android.os.UserHandle;
+ import android.os.UserManager;
+ import android.text.TextUtils;
+@@ -429,6 +432,8 @@ public class KeyguardIndicationController {
+     }
+ 
+     public void setIndicationArea(ViewGroup indicationArea) {
++        resetNiceCharge();
++        mNiceAreaReady = true;
+         mIndicationArea = indicationArea;
+         mTopIndicationView = indicationArea.findViewById(R.id.keyguard_indication_text);
+         mLockScreenIndicationView = indicationArea.findViewById(
+@@ -474,6 +479,8 @@ public class KeyguardIndicationController {
+     }
+ 
+     public void dispose() {
++        mNiceAreaReady = false;
++        resetNiceCharge();
+         mIndicationAreaDisposables.dispose();
+         if (mRotateTextViewController != null) {
+             mRotateTextViewController.destroy();
+@@ -660,7 +667,143 @@ public class KeyguardIndicationController {
+         });
+     }
+ 
++    // Keep this presentation local to the awake keyguard's ordinary battery indication.
++    // Only BatteryService observes the driver. The event may follow the plug callback.
++    private static final long NICE_QUERY_MS = 5_000;
++    private static final long NICE_EXPIRY_MS = 2 * NICE_QUERY_MS;
++    private int mNiceWiredPlug;
++    private boolean mNiceAreaReady;
++    private boolean mNiceMonitoring;
++    private boolean mNiceReading;
++    private int mNiceGeneration;
++    private long mNiceValidUntil;
++    private final Runnable mNicePoll = this::queryNiceCharge;
++    private final Runnable mNiceExpire = () -> setNiceCharge(false);
++
++    private boolean canShowNiceCharge() {
++        return "nice".equals(Build.DEVICE) && mNiceAreaReady && mVisible && !mDozing
++                && !mDreaming && mKeyguardStateController.isShowing()
++                && mNiceWiredPlug != 0 && mPowerPluggedIn && mPowerPluggedInWired
++                && !mPowerPluggedInWireless && !mPowerPluggedInDock
++                && mBatteryPresent && !mBatteryDead && !mPowerCharged
++                && mBatteryLevel >= 0 && mBatteryLevel < 100
++                && !mEnableBatteryDefender && !mBatteryDefender && !mIncompatibleCharger
++                && TextUtils.isEmpty(mAlignmentIndication)
++                && (mChargingSpeed == BatteryStatus.CHARGING_REGULAR
++                        || mChargingSpeed == BatteryStatus.CHARGING_FAST)
++                && !BatteryChargeLimit.isChargeLimitEnabled(mContext);
++    }
++
++    private void resetNiceCharge() {
++        mNiceGeneration++;
++        mNiceMonitoring = false;
++        mNiceValidUntil = 0;
++        mHandler.removeCallbacks(mNicePoll);
++        mHandler.removeCallbacks(mNiceExpire);
++    }
++
++    private void updateNiceMonitoring() {
++        if (!canShowNiceCharge()) {
++            if (mNiceMonitoring) {
++                resetNiceCharge();
++            }
++        } else if (!mNiceMonitoring) {
++            mNiceMonitoring = true;
++            queryNiceCharge();
++        }
++    }
++
++    private void queryNiceCharge() {
++        if (!mNiceMonitoring || mNiceReading) {
++            return;
++        }
++        if (!canShowNiceCharge()) {
++            setNiceCharge(false);
++            resetNiceCharge();
++            return;
++        }
++        final int generation = mNiceGeneration;
++        final int plug = mNiceWiredPlug;
++        final long started = SystemClock.elapsedRealtime();
++        mNiceReading = true;
++        mBackgroundExecutor.execute(() -> {
++            final boolean turbo = readNiceCharge(plug);
++            mExecutor.execute(() -> {
++                mNiceReading = false;
++                if (generation != mNiceGeneration) {
++                    // A new visible attachment can now issue its own independent read.
++                    queryNiceCharge();
++                    return;
++                }
++                if (!canShowNiceCharge()) {
++                    setNiceCharge(false);
++                    resetNiceCharge();
++                    return;
++                }
++                setNiceCharge(turbo && SystemClock.elapsedRealtime() - started < NICE_QUERY_MS);
++                if (mNiceMonitoring) {
++                    mHandler.postDelayed(mNicePoll, NICE_QUERY_MS);
++                }
++            });
++        });
++    }
++
++    private boolean readNiceCharge(int plug) {
++        try {
++            final PowerManager power = mContext.getSystemService(PowerManager.class);
++            final BatteryManager battery = mContext.getSystemService(BatteryManager.class);
++            if (battery == null || power == null || !power.isInteractive()
++                    || power.getCurrentThermalStatus() != PowerManager.THERMAL_STATUS_NONE) {
++                return false;
++            }
++            // The battery query can block while the screen or thermal status changes.
++            return battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_NICE_TURBO_PLUG)
++                    == plug && power.isInteractive()
++                    && power.getCurrentThermalStatus() == PowerManager.THERMAL_STATUS_NONE;
++        } catch (RuntimeException ignored) {
++            return false;
++        }
++    }
++
++    private void setNiceCharge(boolean turbo) {
++        final boolean wasShown = mNiceValidUntil != 0;
++        mHandler.removeCallbacks(mNiceExpire);
++        mNiceValidUntil = 0;
++        if (turbo) {
++            mNiceValidUntil = SystemClock.elapsedRealtime() + NICE_EXPIRY_MS;
++            mHandler.postDelayed(mNiceExpire, NICE_EXPIRY_MS);
++        }
++        if (wasShown != turbo && mNiceAreaReady && mVisible && !mDozing
++                && !mDreaming && mKeyguardStateController.isShowing()) {
++            updateLockScreenBatteryMsg(false /* animate */);
++        }
++    }
++
++    private String niceBatteryMessage(String original) {
++        if (SystemClock.elapsedRealtime() >= mNiceValidUntil || !canShowNiceCharge()) {
++            return original;
++        }
++        // Leave any different string intact, including warnings or policy overrides.
++        final boolean fast = mChargingSpeed == BatteryStatus.CHARGING_FAST;
++        final String percentage = NumberFormat.getPercentInstance().format(mBatteryLevel / 100f);
++        if (mChargingTimeRemaining > 0) {
++            final String time = Formatter.formatShortElapsedTimeRoundingUpToMinutes(
++                    mContext, mChargingTimeRemaining);
++            final String ordinary = mContext.getString(fast
++                    ? R.string.keyguard_indication_charging_time_fast
++                    : R.string.keyguard_indication_charging_time, time, percentage);
++            return ordinary.equals(original) ? mContext.getString(
++                    R.string.keyguard_indication_nice_turbo_time, time, percentage) : original;
++        }
++        final String ordinary = mContext.getString(fast
++                ? R.string.keyguard_plugged_in_charging_fast
++                : R.string.keyguard_plugged_in, percentage);
++        return ordinary.equals(original) ? mContext.getString(
++                R.string.keyguard_indication_nice_turbo, percentage) : original;
++    }
++
+     private void updateLockScreenBatteryMsg(boolean animate) {
++        updateNiceMonitoring();
+         if (mPowerPluggedIn || mEnableBatteryDefender) {
+             String powerIndication = computePowerIndication();
+             if (DEBUG_CHARGING_SPEED) {
+@@ -671,7 +814,7 @@ public class KeyguardIndicationController {
+             mRotateTextViewController.updateIndication(
+                     INDICATION_TYPE_BATTERY,
+                     new KeyguardIndication.Builder()
+-                            .setMessage(powerIndication)
++                            .setMessage(niceBatteryMessage(powerIndication))
+                             .setTextColor(getInitialTextColorState())
+                             .build(),
+                     animate);
+@@ -977,6 +1120,9 @@ public class KeyguardIndicationController {
+      */
+     public void setVisible(boolean visible) {
+         mVisible = visible;
++        if (!visible) {
++            resetNiceCharge();
++        }
+         mIndicationArea.setVisibility(visible ? VISIBLE : GONE);
+         if (visible) {
+             // If this is called after an error message was already shown, we should not clear it.
+@@ -1449,6 +1595,9 @@ public class KeyguardIndicationController {
+          */
+         @Override
+         public void onRefreshBatteryInfo(BatteryStatus status) {
++            resetNiceCharge();
++            mNiceWiredPlug = status.status == BatteryManager.BATTERY_STATUS_CHARGING
++                    && status.isPluggedInWired() ? status.plugged : 0;
+             boolean isChargingOrFull = status.status == BatteryManager.BATTERY_STATUS_CHARGING
+                     || status.isCharged();
+             boolean wasPluggedIn = mPowerPluggedIn;
+@@ -1874,6 +2023,7 @@ public class KeyguardIndicationController {
+                         return;
+                     }
+                     mDozing = dozing;
++                    resetNiceCharge();
+ 
+                     if (mDozing) {
+                         hideBiometricMessage();
+@@ -1887,6 +2037,11 @@ public class KeyguardIndicationController {
+                         return;
+                     }
+                     mDreaming = dreaming;
++                    resetNiceCharge();
++                    if (mNiceAreaReady && mVisible && !mDozing
++                            && mKeyguardStateController.isShowing()) {
++                        updateLockScreenBatteryMsg(false /* animate */);
++                    }
+ 
+                     if (mDreaming) {
+                         hideBiometricMessage();
+@@ -1904,6 +2059,7 @@ public class KeyguardIndicationController {
+ 
+                 @Override
+                 public void onKeyguardShowingChanged() {
++                    resetNiceCharge();
+                     // All transient messages are gone the next time keyguard is shown
+                     if (!mKeyguardStateController.isShowing()) {
+                         mKeyguardLogger.log(TAG, LogLevel.DEBUG, "clear messages");
+diff --git a/frameworks/base/services/core/java/com/android/server/BatteryService.java b/frameworks/base/services/core/java/com/android/server/BatteryService.java
+index 8da933f..5907ccc 100644
+--- a/frameworks/base/services/core/java/com/android/server/BatteryService.java
++++ b/frameworks/base/services/core/java/com/android/server/BatteryService.java
+@@ -41,6 +41,7 @@ import android.content.pm.PackageManagerInternal;
+ import android.content.pm.ResolveInfo;
+ import android.database.ContentObserver;
+ import android.hardware.health.BatteryChargingPolicy;
++import android.hardware.health.BatteryChargingState;
+ import android.hardware.health.HealthInfo;
+ import android.hardware.health.V2_1.BatteryCapacityLevel;
+ import android.hardware.usb.UsbManager;
+@@ -169,6 +170,125 @@ public final class BatteryService extends SystemService {
+     private final Handler mHandler;
+ 
+     private final Object mLock = new Object();
++
++    // A charge class belongs to a wired attachment, never to the battery or a user setting.
++    @GuardedBy("mLock")
++    private long mNiceChargeGeneration;
++    @GuardedBy("mLock")
++    private int mNiceTurboPlug = BATTERY_PLUGGED_NONE;
++
++    private void observeNiceChargeClass() {
++        if (!"nice".equals(Build.DEVICE)) {
++            return;
++        }
++        new UEventObserver() {
++            @Override
++            public void onUEvent(UEvent event) {
++                if (!"power_supply".equals(event.get("SUBSYSTEM"))
++                        || !"battery".equals(event.get("POWER_SUPPLY_NAME"))) {
++                    return;
++                }
++                final String rate = event.get("POWER_SUPPLY_CHARGE_RATE");
++                final String wired = event.get("POWER_SUPPLY_VBUS_PRESENT");
++                final String liquid = event.get("POWER_SUPPLY_LPD_PRESENT");
++                final boolean change = "change".equals(event.get("ACTION"));
++                if (change && rate == null && wired == null
++                        && (liquid == null || "false".equals(liquid))) {
++                    // Ordinary update or standalone liquid-clear. Neither grants a class.
++                    return;
++                }
++                synchronized (mLock) {
++                    resetNiceChargeLocked();
++                    if (change && "Turbo".equals(rate) && "true".equals(wired)
++                            && "false".equals(liquid) && !mUpdatesStopped) {
++                        mNiceTurboPlug = niceWiredPlug(mHealthInfo);
++                    }
++                }
++            }
++        }.startObserving("POWER_SUPPLY_NAME=battery");
++    }
++
++    @GuardedBy("mLock")
++    private void resetNiceChargeLocked() {
++        mNiceTurboPlug = BATTERY_PLUGGED_NONE;
++        mNiceChargeGeneration++;
++    }
++
++    private static int niceWiredPlug(@Nullable HealthInfo info) {
++        if (info == null || info.chargerWirelessOnline || info.chargerDockOnline
++                || info.chargerAcOnline == info.chargerUsbOnline) {
++            return BATTERY_PLUGGED_NONE;
++        }
++        return plugType(info);
++    }
++
++    private static boolean niceProfileAllowsIndicator(HealthInfo info) {
++        // Some Motorola builds expose neither optional charging classification (both report
++        // INVALID). A missing profile is never evidence of current or of a Turbo class.
++        return (info.chargingState == BatteryChargingState.NORMAL
++                && info.chargingPolicy == BatteryChargingPolicy.DEFAULT)
++                || (info.chargingState == BatteryChargingState.INVALID
++                && info.chargingPolicy == BatteryChargingPolicy.INVALID);
++    }
++
++    private static boolean niceCharging(@Nullable HealthInfo info, int plug) {
++        return info != null && info.batteryPresent && info.batteryLevel >= 0
++                && info.batteryLevel < 100 && info.batteryCurrentMicroamps > 0
++                && info.batteryHealth == BatteryManager.BATTERY_HEALTH_GOOD
++                && info.batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING
++                && niceProfileAllowsIndicator(info) && niceWiredPlug(info) == plug;
++    }
++
++    @GuardedBy("mLock")
++    private boolean niceEligibleLocked() {
++        return mNiceTurboPlug != BATTERY_PLUGGED_NONE && !mUpdatesStopped
++                && !mBatteryInputSuspended && mInvalidCharger == 0
++                && niceCharging(mHealthInfo, mNiceTurboPlug);
++    }
++
++    private int getNiceTurboPlug(BatteryProperty scratch) {
++        final long generation;
++        final int plug;
++        synchronized (mLock) {
++            if (!niceEligibleLocked()) {
++                return BATTERY_PLUGGED_NONE;
++            }
++            generation = mNiceChargeGeneration;
++            plug = mNiceTurboPlug;
++        }
++        // HealthInfo can be cached. Query charge current and status independently, off mLock.
++        final HealthInfo snapshot;
++        final boolean active;
++        try {
++            snapshot = mHealthServiceWrapper.getHealthInfo();
++            active = niceCharging(snapshot, plug)
++                    && mHealthServiceWrapper.getProperty(
++                            BatteryManager.BATTERY_PROPERTY_CURRENT_NOW, scratch) == 0
++                    && scratch.getLong() > 0
++                    && mHealthServiceWrapper.getProperty(
++                            BatteryManager.BATTERY_PROPERTY_STATUS, scratch) == 0
++                    && scratch.getLong() == BatteryManager.BATTERY_STATUS_CHARGING
++                    && !isIncompatibleCharging();
++        } catch (RemoteException | RuntimeException e) {
++            synchronized (mLock) {
++                if (generation == mNiceChargeGeneration) {
++                    resetNiceChargeLocked();
++                }
++            }
++            return BATTERY_PLUGGED_NONE;
++        }
++        synchronized (mLock) {
++            if (generation != mNiceChargeGeneration) {
++                return BATTERY_PLUGGED_NONE;
++            }
++            if (niceWiredPlug(snapshot) != plug) {
++                resetNiceChargeLocked();
++                return BATTERY_PLUGGED_NONE;
++            }
++            return active && niceEligibleLocked() ? plug : BATTERY_PLUGGED_NONE;
++        }
++    }
++
+     private final ConditionVariable mConditionVariable = new ConditionVariable();
+     private HealthInfo mHealthInfo;
+     private final HealthInfo mLastHealthInfo = new HealthInfo();
+@@ -548,6 +668,7 @@ public final class BatteryService extends SystemService {
+     @Override
+     public void onStart() {
+         registerHealthCallback();
++        observeNiceChargeClass();
+ 
+         mBinderService = new BinderService();
+         publishBinderService("battery", mBinderService);
+@@ -827,6 +948,10 @@ public final class BatteryService extends SystemService {
+                 mHealthInfo.batteryStatus != BatteryManager.BATTERY_STATUS_UNKNOWN
+                         && mHealthInfo.batteryLevel <= mCriticalBatteryLevel;
+         mPlugType = plugType(mHealthInfo);
++        if (mNiceTurboPlug != BATTERY_PLUGGED_NONE
++                && (mUpdatesStopped || niceWiredPlug(mHealthInfo) != mNiceTurboPlug)) {
++            resetNiceChargeLocked();
++        }
+ 
+         if (DEBUG) {
+             Slog.d(TAG, "Processing new values: "
+@@ -2300,6 +2425,18 @@ public final class BatteryService extends SystemService {
+         @RequiresPermission(value = android.Manifest.permission.BATTERY_STATS, conditional = true)
+         public int getProperty(int id, final BatteryProperty prop) throws RemoteException {
+             switch (id) {
++                case BatteryManager.BATTERY_PROPERTY_NICE_TURBO_PLUG:
++                    mContext.enforceCallingPermission(
++                            android.Manifest.permission.BATTERY_STATS, null);
++                    if (!"nice".equals(Build.DEVICE)) {
++                        return -1;
++                    }
++                    if (UserHandle.getAppId(Binder.getCallingUid()) != Process.SYSTEM_UID) {
++                        mContext.enforceCallingPermission(
++                                android.Manifest.permission.STATUS_BAR_SERVICE, null);
++                    }
++                    prop.setLong(getNiceTurboPlug(prop));
++                    return 0;
+                 case BatteryManager.BATTERY_PROPERTY_STATE_OF_HEALTH:
+                     if (stateOfHealthPublic()) {
+                         break;
+diff --git a/frameworks/base/services/core/java/com/android/server/biometrics/sensors/SensorOverlays.java b/frameworks/base/services/core/java/com/android/server/biometrics/sensors/SensorOverlays.java
+index f5a2f34..1fe06c9 100644
+--- a/frameworks/base/services/core/java/com/android/server/biometrics/sensors/SensorOverlays.java
++++ b/frameworks/base/services/core/java/com/android/server/biometrics/sensors/SensorOverlays.java
+@@ -22,6 +22,8 @@ import android.annotation.Nullable;
+ import android.hardware.biometrics.BiometricRequestConstants;
+ import android.hardware.fingerprint.IUdfpsOverlayController;
+ import android.hardware.fingerprint.IUdfpsOverlayControllerCallback;
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback;
++import android.os.Binder;
+ import android.os.RemoteException;
+ import android.util.Slog;
+ 
+@@ -68,6 +70,27 @@ public final class SensorOverlays {
+                         public void onUserCanceled() {
+                             client.onUserCanceled();
+                         }
++
++                        @Override
++                        public void enableUdfpsHbm(IUdfpsRefreshRateRequestCallback callback) {
++                            requestUdfpsHbm(true, callback);
++                        }
++
++                        @Override
++                        public void disableUdfpsHbm(IUdfpsRefreshRateRequestCallback callback) {
++                            requestUdfpsHbm(false, callback);
++                        }
++
++                        private void requestUdfpsHbm(boolean enable,
++                                IUdfpsRefreshRateRequestCallback callback) {
++                            final long identity = Binder.clearCallingIdentity();
++                            try {
++                                final UdfpsLocalHbm hbm = UdfpsLocalHbm.get(client.getContext());
++                                if (hbm != null && callback != null) hbm.request(enable, callback);
++                            } finally {
++                                Binder.restoreCallingIdentity(identity);
++                            }
++                        }
+                     };
+ 
+             try {
+diff --git a/frameworks/base/services/core/java/com/android/server/biometrics/sensors/UdfpsLocalHbm.java b/frameworks/base/services/core/java/com/android/server/biometrics/sensors/UdfpsLocalHbm.java
+new file mode 100644
+index 0000000..3c67775
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/biometrics/sensors/UdfpsLocalHbm.java
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: Apache-2.0
++package com.android.server.biometrics.sensors;
++
++import android.content.Context;
++import android.hardware.display.DisplayManager;
++import android.hardware.display.DisplayManagerInternal;
++import android.hardware.fingerprint.IUdfpsRefreshRateRequestCallback;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.util.Slog;
++import android.view.Display;
++import android.view.DisplayInfo;
++
++import com.android.internal.R;
++import com.android.server.LocalServices;
++
++/**
++ * The fingerprint light of a Motorola panel, in the order of the stock system: SystemUI asks for
++ * the refresh rate and the light, the light goes on once the rate is there or after 32 ms, and
++ * only then is SystemUI told, which sends the finger to the sensor.
++ */
++final class UdfpsLocalHbm implements DisplayManager.DisplayListener {
++    private static final String TAG = "UdfpsLocalHbm";
++    private static final String PANEL = "com.motorola.hardware.display.panel.IDisplayPanel";
++    private static final int SET_MODE = IBinder.FIRST_CALL_TRANSACTION + 4;
++    private static final int MODE_NORMAL = 0;
++    private static final int MODE_FINGERPRINT = 4;
++    private static final long RATE_WAIT_MS = 32;
++    private static final long RETRY_MS = 500;
++
++    private static UdfpsLocalHbm sInstance;
++
++    private final Handler mHandler;
++    private final float mRate;
++    private final Runnable mLight = this::light;
++    private final Runnable mDarken = this::darken;
++    private final IBinder.DeathRecipient mDeath;
++    // All below on the handler.
++    private IUdfpsRefreshRateRequestCallback mRequest;
++    private boolean mWaitingForScreen;
++    private boolean mLit; // until the panel has accepted the normal mode
++
++    /** Null on devices whose overlay does not ask for this light. */
++    static synchronized UdfpsLocalHbm get(Context context) {
++        if (sInstance == null && context.getResources().getBoolean(
++                R.bool.config_udfps_local_hbm_supported)) {
++            final HandlerThread thread = new HandlerThread(TAG);
++            thread.start();
++            sInstance = new UdfpsLocalHbm(context, new Handler(thread.getLooper()));
++        }
++        return sInstance;
++    }
++
++    UdfpsLocalHbm(Context context, Handler handler) {
++        mHandler = handler;
++        mRate = context.getResources().getInteger(
++                R.integer.config_udfps_local_hbm_fix_refresh_rate);
++        mDeath = () -> mHandler.post(this::clear);
++        context.getSystemService(DisplayManager.class).registerDisplayListener(this, handler,
++                DisplayManager.EVENT_TYPE_DISPLAY_CHANGED | DisplayManager.EVENT_TYPE_DISPLAY_STATE
++                        | DisplayManager.EVENT_TYPE_DISPLAY_REFRESH_RATE,
++                DisplayManager.PRIVATE_EVENT_TYPE_DISPLAY_COMMITTED_STATE_CHANGED);
++    }
++
++    void request(boolean enable, IUdfpsRefreshRateRequestCallback callback) {
++        mHandler.post(() -> {
++            if (enable) enable(callback);
++            else disable(callback);
++        });
++    }
++
++    private void enable(IUdfpsRefreshRateRequestCallback callback) {
++        release();
++        try {
++            callback.asBinder().linkToDeath(mDeath, 0);
++        } catch (RemoteException gone) {
++            clear();
++            return;
++        }
++        mRequest = callback;
++        final DisplayInfo display = display();
++        mWaitingForScreen = !isOn(display);
++        if (mWaitingForScreen) return;
++        if (hasRate(display)) light();
++        else mHandler.postDelayed(mLight, RATE_WAIT_MS);
++    }
++
++    private void disable(IUdfpsRefreshRateRequestCallback callback) {
++        // The previous touch may be switched off after the next one has begun.
++        if (mRequest == null || mRequest.asBinder() == callback.asBinder()) clear();
++        try {
++            callback.onRequestDisabled(Display.DEFAULT_DISPLAY);
++        } catch (RemoteException gone) {
++            // Already dark.
++        }
++    }
++
++    private void light() {
++        mHandler.removeCallbacks(mLight);
++        mHandler.removeCallbacks(mDarken);
++        if (mRequest == null || !isOn(display())) return;
++        mLit = true; // also when the call fails, its effect is unknown then
++        if (!setMode(MODE_FINGERPRINT)) {
++            clear();
++            return;
++        }
++        try {
++            mRequest.onRequestEnabled(Display.DEFAULT_DISPLAY);
++        } catch (RemoteException gone) {
++            clear();
++        }
++    }
++
++    private void clear() {
++        release();
++        if (mLit) darken();
++    }
++
++    private void release() {
++        mHandler.removeCallbacks(mLight);
++        mWaitingForScreen = false;
++        if (mRequest != null) mRequest.asBinder().unlinkToDeath(mDeath, 0);
++        mRequest = null;
++    }
++
++    private void darken() {
++        mHandler.removeCallbacks(mDarken);
++        if (setMode(MODE_NORMAL)) mLit = false;
++        else mHandler.postDelayed(mDarken, RETRY_MS);
++    }
++
++    @Override
++    public void onDisplayAdded(int displayId) {}
++
++    @Override
++    public void onDisplayRemoved(int displayId) {}
++
++    @Override
++    public void onDisplayChanged(int displayId) {
++        if (displayId != Display.DEFAULT_DISPLAY || mRequest == null) return;
++        final DisplayInfo display = display();
++        if (mLit) {
++            if (!isOn(display)) clear();
++        } else if (isOn(display) && (mWaitingForScreen || hasRate(display))) {
++            light();
++        }
++    }
++
++    private static DisplayInfo display() {
++        return LocalServices.getService(DisplayManagerInternal.class)
++                .getDisplayInfo(Display.DEFAULT_DISPLAY);
++    }
++
++    private static boolean isOn(DisplayInfo display) {
++        return display != null && display.state == Display.STATE_ON
++                && display.committedState == Display.STATE_ON;
++    }
++
++    private boolean hasRate(DisplayInfo display) {
++        return mRate == 0 || Math.abs(display.getMode().getRefreshRate() - mRate) < 0.01f;
++    }
++
++    private static boolean setMode(int mode) {
++        final IBinder panel = ServiceManager.checkService(PANEL + "/default");
++        if (panel == null) return false;
++        final Parcel in = Parcel.obtain(panel);
++        final Parcel out = Parcel.obtain();
++        try {
++            in.writeInterfaceToken(PANEL);
++            in.writeInt(mode);
++            if (!panel.transact(SET_MODE, in, out, 0)) return false;
++            out.readException();
++            return out.readInt() == 0;
++        } catch (RemoteException | RuntimeException failed) {
++            Slog.w(TAG, "Panel mode " + mode + " failed", failed);
++            return false;
++        } finally {
++            out.recycle();
++            in.recycle();
++        }
++    }
++}
+diff --git a/frameworks/base/services/core/java/com/android/server/display/mode/DisplayModeDirector.java b/frameworks/base/services/core/java/com/android/server/display/mode/DisplayModeDirector.java
+index ed409b8..3dae21f 100644
+--- a/frameworks/base/services/core/java/com/android/server/display/mode/DisplayModeDirector.java
++++ b/frameworks/base/services/core/java/com/android/server/display/mode/DisplayModeDirector.java
+@@ -1012,6 +1012,8 @@ public class DisplayModeDirector {
+                 Settings.Global.getUriFor(Settings.Global.LOW_POWER_MODE);
+         private final Uri mMatchContentFrameRateSetting =
+                 Settings.Secure.getUriFor(Settings.Secure.MATCH_CONTENT_FRAME_RATE);
++        private final Uri mKeepPeakInDimLightSetting =
++                Settings.System.getUriFor(Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT);
+ 
+         private final Context mContext;
+         private final Handler mHandler;
+@@ -1078,6 +1080,10 @@ public class DisplayModeDirector {
+                     UserHandle.USER_ALL);
+             cr.registerContentObserver(mMatchContentFrameRateSetting,
+                     /* notifyDescendants= */ false, this, UserHandle.USER_ALL);
++            if (supportsPeakInDimLight()) {
++                cr.registerContentObserver(mKeepPeakInDimLightSetting,
++                        /* notifyDescendants= */ false, this, UserHandle.USER_ALL);
++            }
+             mInjector.registerDisplayListener(mDisplayListener, mHandler);
+ 
+             float deviceConfigDefaultPeakRefresh =
+@@ -1116,7 +1122,8 @@ public class DisplayModeDirector {
+         @Override
+         public void onChange(boolean selfChange, Uri uri, int userId) {
+             synchronized (mLock) {
+-                if (mPeakRefreshRateSetting.equals(uri) || mMinRefreshRateSetting.equals(uri)) {
++                if (mPeakRefreshRateSetting.equals(uri) || mMinRefreshRateSetting.equals(uri)
++                        || mKeepPeakInDimLightSetting.equals(uri)) {
+                     updateRefreshRateSettingLocked();
+                 } else if (mLowPowerModeSetting.equals(uri)) {
+                     updateLowPowerModeSettingLocked();
+@@ -1305,9 +1312,39 @@ public class DisplayModeDirector {
+             if (displayId == Display.DEFAULT_DISPLAY) {
+                 mBrightnessObserver.onRefreshRateSettingChangedLocked(minRefreshRate,
+                         maxRefreshRate);
++                mBrightnessObserver.onPeakInDimLightChangedLocked(getPeakInDimLightLocked());
+             }
+         }
+ 
++        private boolean supportsPeakInDimLight() {
++            return mContext.getResources().getBoolean(
++                    R.bool.config_supportsPeakRefreshRateInDimLight);
++        }
++
++        /**
++         * @return the rate to hold in the low brightness zone instead of the configured one, or 0.
++         * The chosen peak must be the highest rate of the panel, or infinity, which Settings writes
++         * for "highest". Any other value keeps the configured rate and its flicker protection.
++         */
++        @GuardedBy("mLock")
++        private int getPeakInDimLightLocked() {
++            final ContentResolver cr = mContext.getContentResolver();
++            if (!supportsPeakInDimLight()
++                    || !mSupportedModesByDisplay.contains(Display.DEFAULT_DISPLAY)
++                    || Settings.System.getIntForUser(cr,
++                            Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, 0,
++                            UserHandle.USER_CURRENT) != 1) {
++                return 0;
++            }
++            float highestRefreshRate = getMaxRefreshRateLocked(Display.DEFAULT_DISPLAY);
++            float peakRefreshRate = Settings.System.getFloatForUser(cr,
++                    Settings.System.PEAK_REFRESH_RATE, mDefaultPeakRefreshRate,
++                    UserHandle.USER_CURRENT);
++            return peakRefreshRate == Float.POSITIVE_INFINITY
++                    || Math.abs(peakRefreshRate - highestRefreshRate) < 0.1f
++                    ? Math.round(highestRefreshRate) : 0;
++        }
++
+         private void removeRefreshRateSetting(int displayId) {
+             mVotesStorage.updateVote(displayId, Vote.PRIORITY_USER_SETTING_PEAK_REFRESH_RATE,
+                     null);
+@@ -1929,6 +1966,8 @@ public class DisplayModeDirector {
+         @Nullable
+         private SparseArray<RefreshRateRange> mLowZoneRefreshRateForThermals;
+         private int mRefreshRateInLowZone;
++        // Replaces mRefreshRateInLowZone if the user chose so, 0 otherwise.
++        private int mPeakInDimLight;
+ 
+         @Nullable
+         private SparseArray<RefreshRateRange> mHighZoneRefreshRateForThermals;
+@@ -2226,6 +2265,15 @@ public class DisplayModeDirector {
+             }
+         }
+ 
++        @VisibleForTesting
++        @GuardedBy("mLock")
++        void onPeakInDimLightChangedLocked(int refreshRate) {
++            if (mPeakInDimLight != refreshRate) {
++                mPeakInDimLight = refreshRate;
++                updateFlickerRefreshRateVotes();
++            }
++        }
++
+         @VisibleForTesting
+         @GuardedBy("mLock")
+         void onLowPowerModeEnabledLocked(boolean enabled) {
+@@ -2343,6 +2391,7 @@ public class DisplayModeDirector {
+             pw.println("    mShouldObserveDisplayLowChange: " + mShouldObserveDisplayLowChange);
+             pw.println("    mShouldObserveAmbientLowChange: " + mShouldObserveAmbientLowChange);
+             pw.println("    mRefreshRateInLowZone: " + mRefreshRateInLowZone);
++            pw.println("    mPeakInDimLight: " + mPeakInDimLight);
+ 
+             for (float d : mLowDisplayBrightnessThresholds) {
+                 pw.println("    mDisplayLowBrightnessThreshold: " + d);
+@@ -2575,8 +2624,9 @@ public class DisplayModeDirector {
+                     refreshRateVote = Vote.forSupportedRefreshRates(mDefaultDisplayDeviceConfig
+                             .getRefreshRateData().lowerBlockingZoneData().supportedModes());
+                 } else {
+-                    refreshRateVote = Vote.forPhysicalRefreshRates(
+-                            mRefreshRateInLowZone, mRefreshRateInLowZone);
++                    int refreshRate =
++                            mPeakInDimLight > 0 ? mPeakInDimLight : mRefreshRateInLowZone;
++                    refreshRateVote = Vote.forPhysicalRefreshRates(refreshRate, refreshRate);
+                     refreshRateSwitchingVote = Vote.forDisableRefreshRateSwitching();
+                 }
+                 if (mLowZoneRefreshRateForThermals != null) {
+diff --git a/frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java b/frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java
+index 372c349..e54135e 100644
+--- a/frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java
++++ b/frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java
+@@ -1015,7 +1015,7 @@ final class DefaultPermissionGrantPolicy {
+         String[] notifPackages = {
+             "com.android.contacts",
+             android.util.PackageUtils.getFirstPartyAppSourcePackageName(mContext),
+-            "app.grapheneos.camera",
++            "app.nice.camera",
+             "app.attestation.auditor",
+             "com.stevesoltys.seedvault",
+         };
+diff --git a/frameworks/base/services/core/java/com/android/server/power/NiceAdaptiveCharging.java b/frameworks/base/services/core/java/com/android/server/power/NiceAdaptiveCharging.java
+new file mode 100644
+index 0000000..ee7cbaf
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/power/NiceAdaptiveCharging.java
+@@ -0,0 +1,377 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.server.power;
++
++import android.app.ActivityManager;
++import android.app.AlarmManager;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.BatteryManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Slog;
++
++import java.time.ZoneId;
++import java.util.UUID;
++
++/** Private system-server controller. Invoke all public methods on the supplied serial worker. */
++public final class NiceAdaptiveCharging {
++    public static final int OFF = NiceAdaptivePlan.OFF;
++    public static final int WAITING = NiceAdaptivePlan.WAITING;
++    public static final int HOLDING = NiceAdaptivePlan.HOLDING;
++    public static final int FINISHING = NiceAdaptivePlan.FINISHING;
++    public static final int UNAVAILABLE = NiceAdaptivePlan.UNAVAILABLE;
++    public static final int RECOVERY_REQUIRED = NiceAdaptivePlan.RECOVERY_REQUIRED;
++
++    private static final String TAG = "NiceAdaptiveCharging";
++    private static final long[] RECOVERY_DELAYS_MS = {5_000L, 30_000L, 120_000L};
++    private static final String MODE = "nice_charging_mode";
++    private static final String READY = "nice_charging_ready_minutes";
++    private static final String CHECK = "com.android.server.power.NICE_ADAPTIVE_CHECK";
++    private static final String EXPIRE = "com.android.server.power.NICE_ADAPTIVE_EXPIRE";
++    private static final String SESSION = "session";
++
++    private final Context mContext;
++    private final Handler mWorker;
++    private final AlarmManager mAlarms;
++    private final NiceAdaptivePlan mPlan;
++    private final Wakeups mWakeups = new Wakeups();
++    private BroadcastReceiver mReceiver;
++    private Runnable mStateChanged;
++    private int mPublished = OFF;
++    private int mMode;
++    private int mReady = -1;
++    private int mRecoveryAttempt;
++    private boolean mRecoveryScheduled;
++    private final Runnable mRecovery = this::recover;
++
++    public NiceAdaptiveCharging(Context context, Handler worker, NiceChargeLimit cap) {
++        mContext = context;
++        mWorker = worker;
++        mAlarms = context.getSystemService(AlarmManager.class);
++        mPlan = new NiceAdaptivePlan(cap, mWakeups);
++    }
++
++    private void checkWorker() {
++        if (Looper.myLooper() != mWorker.getLooper()) {
++            throw new IllegalStateException("Expected charging worker");
++        }
++    }
++
++    public int getState() {
++        checkWorker();
++        return mPlan.state();
++    }
++
++    public void setOnStateChanged(Runnable listener) {
++        checkWorker();
++        mStateChanged = listener;
++    }
++
++    private void recover() {
++        mRecoveryScheduled = false;
++        if (mPlan.state() != RECOVERY_REQUIRED) {
++            return;
++        }
++        // Re-read ownership even if a settings transition already detached our receiver.
++        if (mReceiver == null) {
++            mPlan.stop();
++        } else {
++            mPlan.cancelSession();
++        }
++        publish();
++    }
++
++    private void publish() {
++        if (mPlan.state() != RECOVERY_REQUIRED) {
++            mWorker.removeCallbacks(mRecovery);
++            mRecoveryAttempt = 0;
++            mRecoveryScheduled = false;
++        } else if (!mRecoveryScheduled && mRecoveryAttempt < RECOVERY_DELAYS_MS.length) {
++            long delay = RECOVERY_DELAYS_MS[mRecoveryAttempt++];
++            mRecoveryScheduled = mWorker.postDelayed(mRecovery, delay);
++            if (!mRecoveryScheduled) {
++                Slog.w(TAG, "Recovery requires service restart");
++            }
++        }
++        if (mPublished != mPlan.state()) {
++            mPublished = mPlan.state();
++            if (mStateChanged != null) {
++                mStateChanged.run();
++            }
++        }
++    }
++
++    public void start() {
++        checkWorker();
++        if (mReceiver == null) {
++            applyPolicy(false);
++        }
++    }
++
++    public void onPolicyChanged() {
++        checkWorker();
++        applyPolicy(true);
++    }
++
++    public void onBackendChanged() {
++        checkWorker();
++        if (mReceiver != null) {
++            mPlan.backendChanged(System.currentTimeMillis(), SystemClock.elapsedRealtime());
++        } else if (mPlan.state() == RECOVERY_REQUIRED) {
++            mPlan.stop();
++        }
++        publish();
++    }
++
++    public void chargeNow() {
++        checkWorker();
++        if (mReceiver != null) {
++            mPlan.cancelSession();
++            publish();
++        }
++    }
++
++    public void stop() {
++        checkWorker();
++        detach();
++        publish();
++    }
++
++    private void detach() {
++        BroadcastReceiver receiver = mReceiver;
++        mReceiver = null;
++        mMode = 0;
++        mReady = -1;
++        if (receiver != null) {
++            try {
++                mContext.unregisterReceiver(receiver);
++            } catch (RuntimeException e) {
++                Slog.w(TAG, "Receiver unregister failed");
++            }
++        }
++        if (receiver != null || mPlan.state() != OFF) {
++            mPlan.stop();
++        }
++    }
++
++    private void applyPolicy(boolean explicit) {
++        try {
++            int mode = Settings.Global.getInt(mContext.getContentResolver(), MODE, 0);
++            if (mode != NiceAdaptivePlan.ALARM && mode != NiceAdaptivePlan.CUSTOM) {
++                detach();
++                return;
++            }
++            int ready = mode == NiceAdaptivePlan.CUSTOM
++                    ? Settings.Global.getInt(mContext.getContentResolver(), READY, -1) : -1;
++            if (mReceiver != null && mode == mMode && ready == mReady) {
++                return;
++            }
++            if (mReceiver != null) {
++                detach();
++                if (mPlan.state() == RECOVERY_REQUIRED) {
++                    return;
++                }
++            }
++            mMode = mode;
++            mReady = ready;
++            attach();
++            boolean plugged = plugged();
++            mPlan.start(plugged);
++            if (mPlan.state() != RECOVERY_REQUIRED && explicit && plugged) {
++                evaluate(true);
++            }
++        } catch (RuntimeException e) {
++            mPlan.unavailable();
++            Slog.w(TAG, "Adaptive policy unavailable");
++        } finally {
++            publish();
++        }
++    }
++
++    private void attach() {
++        IntentFilter filter = new IntentFilter();
++        filter.addAction(Intent.ACTION_POWER_CONNECTED);
++        filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
++        filter.addAction(Intent.ACTION_TIME_CHANGED);
++        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
++        filter.addAction(Intent.ACTION_USER_SWITCHED);
++        filter.addAction(Intent.ACTION_SHUTDOWN);
++        filter.addAction(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED);
++        filter.addAction(CHECK);
++        filter.addAction(EXPIRE);
++        BroadcastReceiver receiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                if (this == mReceiver) {
++                    handle(intent);
++                }
++            }
++        };
++        mContext.registerReceiver(receiver, filter, null, mWorker, Context.RECEIVER_NOT_EXPORTED);
++        mReceiver = receiver;
++    }
++
++    private void handle(Intent intent) {
++        try {
++            String action = intent.getAction();
++            if (EXPIRE.equals(action)) {
++                if (mWakeups.matches(intent)) {
++                    mPlan.cancelSession();
++                }
++            } else if (CHECK.equals(action)) {
++                if (mWakeups.matchesCheck(intent)) {
++                    mWakeups.cancelCheck();
++                    evaluate(false);
++                }
++            } else if (Intent.ACTION_TIME_CHANGED.equals(action)) {
++                if (mPlan.clockNeedsRelease(System.currentTimeMillis(),
++                        SystemClock.elapsedRealtime())) {
++                    mPlan.cancelSession();
++                } else {
++                    evaluate(false);
++                }
++            } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
++                mPlan.update(false, false, 0, 0, 0, false);
++            } else if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
++                evaluate(false);
++            } else if (AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED.equals(action)) {
++                if (mMode == NiceAdaptivePlan.ALARM) {
++                    evaluate(false);
++                }
++            } else {
++                // Time zone, active user or system lifetime changes end the hold.
++                mPlan.cancelSession();
++            }
++        } catch (RuntimeException e) {
++            mPlan.unavailable();
++            Slog.w(TAG, "Adaptive session unavailable");
++        }
++        publish();
++    }
++
++    private boolean plugged() {
++        Intent battery = mContext.registerReceiver(null,
++                new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++        int source = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
++        if (source < 0) {
++            throw new IllegalStateException("Unknown power state");
++        }
++        return source != 0;
++    }
++
++    private void evaluate(boolean explicit) {
++        if (Settings.Global.getInt(mContext.getContentResolver(), MODE, 0) != mMode
++                || (mMode == NiceAdaptivePlan.CUSTOM
++                && Settings.Global.getInt(mContext.getContentResolver(), READY, -1) != mReady)) {
++            mPlan.cancelSession();
++            return;
++        }
++        boolean owner = ActivityManager.getCurrentUser() == UserHandle.USER_SYSTEM;
++        boolean connected = plugged();
++        long elapsed = SystemClock.elapsedRealtime();
++        long wall = System.currentTimeMillis();
++        long goal = 0;
++        if (owner && connected) {
++            if (mMode == NiceAdaptivePlan.ALARM) {
++                AlarmManager.AlarmClockInfo alarm = mAlarms.getNextAlarmClock(UserHandle.USER_SYSTEM);
++                goal = alarm == null ? 0 : alarm.getTriggerTime();
++            } else if (mMode == NiceAdaptivePlan.CUSTOM) {
++                goal = NiceAdaptivePlan.localGoal(wall, ZoneId.systemDefault(), mReady);
++            }
++        }
++        mPlan.update(connected, owner, wall, elapsed, goal, explicit);
++    }
++
++    private final class Wakeups implements NiceAdaptivePlan.Wakeups {
++        private PendingIntent mWall;
++        private PendingIntent mElapsed;
++        private String mSession;
++        private PendingIntent mCheck;
++        private String mCheckSession;
++
++        private PendingIntent pending(int request, String action, String token) {
++            Intent intent = new Intent(action).setPackage(mContext.getPackageName())
++                    .setFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY | Intent.FLAG_RECEIVER_FOREGROUND)
++                    .putExtra(SESSION, token);
++            return PendingIntent.getBroadcast(mContext, request, intent,
++                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
++        }
++
++        @Override
++        public void scheduleCheck(long wall) {
++            cancelCheck();
++            mCheckSession = UUID.randomUUID().toString();
++            mCheck = pending(3, CHECK, mCheckSession);
++            mAlarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, wall, mCheck);
++        }
++
++        boolean matchesCheck(Intent intent) {
++            return mCheckSession != null && mCheckSession.equals(intent.getStringExtra(SESSION));
++        }
++
++        @Override
++        public void cancelCheck() {
++            mCheckSession = null;
++            cancelOne(mCheck);
++            mCheck = null;
++        }
++
++        @Override
++        public void arm(long wall, long elapsed) {
++            cancel();
++            mSession = UUID.randomUUID().toString();
++            mElapsed = pending(1, EXPIRE, mSession);
++            mAlarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, elapsed, mElapsed);
++            mWall = pending(2, EXPIRE, mSession);
++            mAlarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, wall, mWall);
++        }
++
++        boolean matches(Intent intent) {
++            return mSession != null && mSession.equals(intent.getStringExtra(SESSION));
++        }
++
++        @Override
++        public void cancel() {
++            cancelCheck();
++            mSession = null;
++            cancelOne(mWall);
++            cancelOne(mElapsed);
++            mWall = null;
++            mElapsed = null;
++        }
++
++        private void cancelOne(PendingIntent token) {
++            if (token == null) {
++                return;
++            }
++            try {
++                mAlarms.cancel(token);
++            } catch (RuntimeException e) {
++                Slog.w(TAG, "Stale alarm ignored");
++            }
++            try {
++                token.cancel();
++            } catch (RuntimeException e) {
++                Slog.w(TAG, "Stale token ignored");
++            }
++        }
++    }
++}
+diff --git a/frameworks/base/services/core/java/com/android/server/power/NiceAdaptivePlan.java b/frameworks/base/services/core/java/com/android/server/power/NiceAdaptivePlan.java
+new file mode 100644
+index 0000000..115cdbd
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/power/NiceAdaptivePlan.java
+@@ -0,0 +1,248 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.server.power;
++
++import com.android.server.power.NiceChargeLimit.Status;
++
++import java.time.DateTimeException;
++import java.time.Instant;
++import java.time.LocalDateTime;
++import java.time.LocalTime;
++import java.time.ZoneId;
++import java.time.ZoneOffset;
++import java.util.List;
++
++/** One charging session. The caller serializes every operation on the power worker. */
++final class NiceAdaptivePlan {
++    static final int OFF = 0;
++    static final int WAITING = 1;
++    static final int HOLDING = 2;
++    static final int FINISHING = 3;
++    static final int UNAVAILABLE = 4;
++    static final int RECOVERY_REQUIRED = 5;
++
++    static final int ALARM = 2;
++    static final int CUSTOM = 3;
++    private static final long MINUTE = 60_000L;
++    // Scheduling margins, not claims about the charger or completion time.
++    static final long LEAD = 90 * MINUTE;
++    static final long MAX_HOLD = 8 * 60 * MINUTE;
++    private static final long MAX_HORIZON = 12 * 60 * MINUTE;
++
++    interface Wakeups {
++        void scheduleCheck(long wall);
++        void cancelCheck();
++        void arm(long wall, long elapsed);
++        void cancel();
++    }
++
++    private final NiceChargeLimit mLimit;
++    private final Wakeups mWakeups;
++    private int mState = OFF;
++    private boolean mPlugged;
++    private boolean mSuppressed;
++    private boolean mMayOwn;
++    private long mGoal;
++    private long mWallDeadline;
++    private long mElapsedDeadline;
++
++    NiceAdaptivePlan(NiceChargeLimit limit, Wakeups wakeups) {
++        mLimit = limit;
++        mWakeups = wakeups;
++    }
++
++    int state() {
++        return mState;
++    }
++
++    /** Avoid scheduling across an ambiguous fall-back or nonexistent spring-forward time. */
++    static long localGoal(long wall, ZoneId zone, int minute) {
++        if (wall <= 0 || minute < 0 || minute >= 24 * 60) {
++            return 0;
++        }
++        try {
++            LocalDateTime now = Instant.ofEpochMilli(wall).atZone(zone).toLocalDateTime();
++            LocalDateTime target = now.toLocalDate().atTime(LocalTime.of(minute / 60, minute % 60));
++            if (!target.isAfter(now)) {
++                target = target.plusDays(1);
++            }
++            List<ZoneOffset> offsets = zone.getRules().getValidOffsets(target);
++            return offsets.size() == 1 ? target.toInstant(offsets.get(0)).toEpochMilli() : 0;
++        } catch (DateTimeException | ArithmeticException e) {
++            return 0;
++        }
++    }
++
++    private Status status() {
++        try {
++            Status status = mLimit.adaptiveStatus();
++            return status == null ? Status.UNKNOWN : status;
++        } catch (RuntimeException e) {
++            return Status.UNKNOWN;
++        }
++    }
++
++    /** Never clear someone else's limit or infer recovery from an unacknowledged call. */
++    private void finish(int target) {
++        mWakeups.cancelCheck();
++        mSuppressed = mPlugged;
++        mGoal = 0;
++        Status observed = status();
++        if (observed == Status.HELD) {
++            mMayOwn = true;
++            try {
++                observed = mLimit.releaseAdaptiveHold();
++            } catch (RuntimeException e) {
++                observed = Status.UNKNOWN;
++            }
++        }
++        if (observed == Status.IDLE || observed == Status.OTHER_OWNER) {
++            mMayOwn = false;
++            mState = observed == Status.OTHER_OWNER && target != OFF ? UNAVAILABLE : target;
++            mWakeups.cancel();
++        } else {
++            // Keep any fallback wakeup until a fresh read establishes a safe outcome.
++            mState = mMayOwn ? RECOVERY_REQUIRED : UNAVAILABLE;
++        }
++    }
++
++    void start(boolean plugged) {
++        mPlugged = plugged;
++        // An earlier process might have died after the cap was applied.
++        mMayOwn = true;
++        finish(WAITING);
++    }
++
++    void stop() {
++        finish(OFF);
++        mWakeups.cancel();
++    }
++
++    void cancelSession() {
++        finish(mPlugged ? FINISHING : WAITING);
++    }
++
++    private boolean due(long wall, long elapsed) {
++        return wall <= 0 || elapsed < 0 || wall >= mWallDeadline || elapsed >= mElapsedDeadline;
++    }
++
++    boolean clockNeedsRelease(long wall, long elapsed) {
++        if (mState != HOLDING) {
++            return false;
++        }
++        // The original RTC and monotonic deadlines stay fixed even for a small correction.
++        return due(wall, elapsed)
++                || Math.abs((mWallDeadline - wall) - (mElapsedDeadline - elapsed)) > 2 * MINUTE;
++    }
++
++    void backendChanged(long wall, long elapsed) {
++        if (mState == HOLDING && !due(wall, elapsed) && status() == Status.HELD) {
++            return;
++        }
++        cancelSession();
++    }
++
++    void unavailable() {
++        finish(UNAVAILABLE);
++    }
++
++    void update(boolean plugged, boolean owner, long wall, long elapsed, long goal,
++            boolean explicitEnable) {
++        if (!plugged) {
++            mPlugged = false;
++            finish(WAITING);
++            return;
++        }
++        boolean justConnected = !mPlugged;
++        mPlugged = true;
++        if (!owner) {
++            cancelSession();
++            return;
++        }
++        if (mState == RECOVERY_REQUIRED) {
++            cancelSession();
++            return;
++        }
++        if (mState == HOLDING) {
++            // Never extend an existing hold when an alarm is postponed or replaced.
++            if (goal != mGoal || due(wall, elapsed)) {
++                cancelSession();
++            }
++            return;
++        }
++        if (justConnected || explicitEnable) {
++            mSuppressed = false;
++        }
++        if (mSuppressed) {
++            return;
++        }
++        mWakeups.cancelCheck();
++        if (wall <= 0 || elapsed < 0 || goal <= wall) {
++            mState = WAITING;
++            return;
++        }
++        if (goal - wall > MAX_HORIZON) {
++            // No hardware change until a fresh decision inside the eligibility window.
++            try {
++                mWakeups.scheduleCheck(goal - MAX_HORIZON);
++                mState = WAITING;
++            } catch (RuntimeException e) {
++                mWakeups.cancelCheck();
++                mState = UNAVAILABLE;
++            }
++            return;
++        }
++        long duration = Math.min(MAX_HOLD, goal - wall - LEAD);
++        if (duration <= 0 || elapsed > Long.MAX_VALUE - duration) {
++            mSuppressed = true;
++            mState = FINISHING;
++            return;
++        }
++        if (status() != Status.IDLE) {
++            unavailable();
++            return;
++        }
++        long wallDeadline = wall + duration;
++        long elapsedDeadline = elapsed + duration;
++        try {
++            mWakeups.arm(wallDeadline, elapsedDeadline);
++        } catch (RuntimeException e) {
++            mWakeups.cancel();
++            mSuppressed = true;
++            mState = UNAVAILABLE;
++            return;
++        }
++        Status result;
++        mMayOwn = true;
++        try {
++            result = mLimit.hold80Until(wallDeadline, elapsedDeadline);
++        } catch (RuntimeException e) {
++            result = Status.UNKNOWN;
++        }
++        if (result == Status.HELD) {
++            mGoal = goal;
++            mWallDeadline = wallDeadline;
++            mElapsedDeadline = elapsedDeadline;
++            mState = HOLDING;
++        } else if (result == Status.IDLE || result == Status.OTHER_OWNER) {
++            mMayOwn = false;
++            mSuppressed = true;
++            mState = UNAVAILABLE;
++            mWakeups.cancel();
++        } else {
++            mSuppressed = true;
++            mState = RECOVERY_REQUIRED;
++        }
++    }
++}
+diff --git a/frameworks/base/services/core/java/com/android/server/power/NiceChargeLimit.java b/frameworks/base/services/core/java/com/android/server/power/NiceChargeLimit.java
+new file mode 100644
+index 0000000..0842951
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/power/NiceChargeLimit.java
+@@ -0,0 +1,361 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.power;
++
++import android.content.Context;
++import android.os.Binder;
++import android.os.Build;
++import android.os.Environment;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.Parcel;
++import android.os.Process;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.util.AtomicFile;
++
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.File;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/** One worker-owned system_server client for the nice Motorola Health V1 service. */
++public final class NiceChargeLimit {
++    /** HELD means matching owned bounds. It does not establish physical charge suspension. */
++    public enum Status { IDLE, HELD, OTHER_OWNER, UNKNOWN }
++
++    private static final int NONE = 0;
++    private static final int FIXED = 1;
++    private static final int ADAPTIVE = 2;
++    private static final int QUERY = 0;
++    private static final int ACQUIRE = 1;
++    private static final int RELEASE = 2;
++    private static final long MAX_HOLD_MS = 8 * 60 * 60 * 1000L;
++
++    private final AtomicBoolean mBusy = new AtomicBoolean();
++    private final Store mStore;
++    private final Source mSource;
++    private volatile Runnable mChanged;
++    private MotoSession mSession;
++
++    /** Called by the sole policy manager. Settings never obtains a HAL handle. */
++    public NiceChargeLimit(Context context) {
++        this(new Journal(new File(Environment.getDataSystemDirectory(), "nice-charge-limit-v1")),
++                null);
++    }
++
++    interface Store {
++        int read() throws IOException;
++        void write(int owner) throws IOException;
++    }
++
++    interface Session {
++        Status read() throws RemoteException;
++        boolean set(boolean enabled) throws RemoteException;
++        void check() throws RemoteException;
++    }
++
++    interface Source {
++        Session get() throws RemoteException;
++    }
++
++    NiceChargeLimit(Store store, Source source) {
++        mStore = store;
++        mSource = source != null ? source : this::connect;
++    }
++
++    /** The callback may run on a binder thread. Only enqueue reconciliation from it. */
++    public void setOnBackendChanged(Runnable callback) {
++        mChanged = callback;
++    }
++
++    public Status fixedStatus() {
++        return run(FIXED, QUERY, 0, 0);
++    }
++
++    public Status setFixed80(boolean enabled) {
++        return run(FIXED, enabled ? ACQUIRE : RELEASE, 0, 0);
++    }
++
++    public Status adaptiveStatus() {
++        return run(ADAPTIVE, QUERY, 0, 0);
++    }
++
++    /** The caller must have already armed both independent wakeups. Never extend a hold. */
++    public Status hold80Until(long wallDeadlineMillis, long elapsedDeadlineMillis) {
++        return run(ADAPTIVE, ACQUIRE, wallDeadlineMillis, elapsedDeadlineMillis);
++    }
++
++    public Status releaseAdaptiveHold() {
++        return run(ADAPTIVE, RELEASE, 0, 0);
++    }
++
++    private static boolean validDeadline(int owner, long wall, long elapsed) {
++        if (owner == FIXED) return true;
++        long now = System.currentTimeMillis();
++        long uptime = SystemClock.elapsedRealtime();
++        return now > 0 && uptime >= 0 && wall > now && elapsed > uptime
++                && wall - now <= MAX_HOLD_MS && elapsed - uptime <= MAX_HOLD_MS;
++    }
++
++    private Status run(int owner, int action, long wall, long elapsed) {
++        if (!mBusy.compareAndSet(false, true)) return Status.UNKNOWN;
++        try {
++            Session session = mSource.get();
++            int prior = mStore.read();
++            Status actual = session.read();
++            if (actual == Status.UNKNOWN) return Status.UNKNOWN;
++            if (actual == Status.OTHER_OWNER || actual == Status.HELD && prior == NONE) {
++                // Lost ownership must never let a later coincidental 80% match be cleared.
++                if (prior != NONE) mStore.write(NONE);
++                return Status.OTHER_OWNER;
++            }
++            if (actual == Status.HELD) {
++                if (prior != owner) return Status.OTHER_OWNER;
++                if (action == RELEASE) return restore(session);
++                if (action == ACQUIRE && owner == ADAPTIVE) return Status.UNKNOWN;
++                session.check();
++                return Status.HELD;
++            }
++            // The only prior state we can restore is exactly (-1, -1).
++            if (prior != NONE) mStore.write(NONE);
++            if (action != ACQUIRE) return Status.IDLE;
++            if (!validDeadline(owner, wall, elapsed)) return Status.UNKNOWN;
++
++            // Reserve ownership durably before the request. Recheck after disk I/O.
++            mStore.write(owner);
++            Status recheck;
++            try {
++                recheck = session.read();
++            } catch (RemoteException | RuntimeException e) {
++                // No setter was attempted. Do not reserve an unobserved cap on a new session.
++                mStore.write(NONE);
++                throw e;
++            }
++            if (recheck != Status.IDLE || !validDeadline(owner, wall, elapsed)) {
++                mStore.write(NONE);
++                return recheck == Status.UNKNOWN || recheck == Status.IDLE
++                        ? Status.UNKNOWN : Status.OTHER_OWNER;
++            }
++            boolean acknowledged = session.set(true);
++            actual = session.read();
++            if (actual == Status.HELD) {
++                if (!acknowledged || !validDeadline(owner, wall, elapsed)) {
++                    // One bounded compensation, only on a positively observed owned pair.
++                    return restore(session);
++                }
++                session.check();
++                return Status.HELD;
++            }
++            if (actual != Status.UNKNOWN) mStore.write(NONE);
++            return actual;
++        } catch (IOException | RemoteException | RuntimeException e) {
++            // Preserve a pending reservation if a call could have reached the HAL.
++            return Status.UNKNOWN;
++        } finally {
++            mBusy.set(false);
++        }
++    }
++
++    private Status restore(Session session) throws IOException, RemoteException {
++        if (session.read() != Status.HELD) return Status.UNKNOWN;
++        boolean acknowledged = session.set(false);
++        Status observed = session.read();
++        if (observed == Status.IDLE || observed == Status.OTHER_OWNER) mStore.write(NONE);
++        if (!acknowledged || observed != Status.IDLE) return Status.UNKNOWN;
++        session.check();
++        return Status.IDLE;
++    }
++
++    private Session connect() throws RemoteException {
++        if (Process.myUid() != Process.SYSTEM_UID || Binder.getCallingUid() != Process.SYSTEM_UID
++                || Looper.myLooper() == Looper.getMainLooper() || !"nice".equals(Build.DEVICE)
++                || !"XT2527-5".equals(SystemProperties.get("ro.boot.hardware.sku"))
++                || !"retin".equals(SystemProperties.get("ro.carrier"))
++                || !ServiceManager.isDeclared(MotoSession.NAME)) {
++            throw new RemoteException();
++        }
++        IBinder binder = ServiceManager.checkService(MotoSession.NAME);
++        if (binder == null) throw new RemoteException();
++        if (mSession != null && mSession.mBinder == binder) {
++            mSession.check();
++            return mSession;
++        }
++        if (mSession != null) {
++            mSession.unlink();
++            mSession = null;
++        }
++        MotoSession next = new MotoSession(binder, () -> {
++            Runnable callback = mChanged;
++            if (callback != null) callback.run();
++        });
++        mSession = next;
++        return next;
++    }
++
++    private static final class MotoSession implements Session, IBinder.DeathRecipient {
++        private static final String DESCRIPTOR = "motorola.hardware.health.IMotoHealth";
++        private static final String NAME = DESCRIPTOR + "/default";
++        private static final String HASH = "d0244cf174e25b2e0af73d4db32402a9233d18f2";
++        private static final int GET_LIMITS = IBinder.FIRST_CALL_TRANSACTION;
++        private static final int SET_LIMITS = IBinder.FIRST_CALL_TRANSACTION + 1;
++        private static final int GET_VERSION = IBinder.LAST_CALL_TRANSACTION;
++        private static final int GET_HASH = IBinder.LAST_CALL_TRANSACTION - 1;
++        private final IBinder mBinder;
++        private final Runnable mChanged;
++        private volatile boolean mDead;
++
++        MotoSession(IBinder binder, Runnable changed) throws RemoteException {
++            mBinder = binder;
++            mChanged = changed;
++            if (!DESCRIPTOR.equals(binder.getInterfaceDescriptor())
++                    || call(GET_VERSION, false) != 1 || call(GET_HASH, false) != 1) {
++                throw new RemoteException();
++            }
++            binder.linkToDeath(this, 0);
++        }
++
++        @Override
++        public void binderDied() {
++            mDead = true;
++            mChanged.run();
++        }
++
++        void unlink() {
++            if (!mDead) mBinder.unlinkToDeath(this, 0);
++        }
++
++        @Override
++        public void check() throws RemoteException {
++            if (mDead || !mBinder.isBinderAlive() || ServiceManager.checkService(NAME) != mBinder) {
++                throw new RemoteException();
++            }
++        }
++
++        @Override
++        public Status read() throws RemoteException {
++            int upper = call(GET_LIMITS, false);
++            if (upper == -1) return Status.IDLE;
++            if (upper == 80) return Status.HELD;
++            return Status.OTHER_OWNER;
++        }
++
++        @Override
++        public boolean set(boolean enabled) throws RemoteException {
++            return call(SET_LIMITS, enabled) == 0;
++        }
++
++        private int call(int code, boolean enabled) throws RemoteException {
++            check();
++            Parcel in = Parcel.obtain(mBinder);
++            Parcel out = Parcel.obtain();
++            try {
++                in.writeInterfaceToken(DESCRIPTOR);
++                if (code == SET_LIMITS) {
++                    in.writeInt(-1);
++                    in.writeInt(enabled ? 80 : -1);
++                }
++                if (!mBinder.transact(code, in, out, 0) || out.dataAvail() < 4) {
++                    throw new RemoteException();
++                }
++                out.readException();
++                int value;
++                if (code == GET_HASH) {
++                    if (!HASH.equals(out.readString())) throw new RemoteException();
++                    value = 1;
++                } else if (code == GET_LIMITS) {
++                    // V1: Result, non-null indicator, Range byte count, lower, upper.
++                    if (out.dataAvail() != 20 || out.readInt() != 0 || out.readInt() != 1
++                            || out.readInt() != 12) throw new RemoteException();
++                    int lower = out.readInt();
++                    int upper = out.readInt();
++                    if (lower == -1 && upper == -1) {
++                        value = -1;
++                    } else if (upper < 1 || upper > 100 || lower < -1 || lower == 0
++                            || lower >= upper) {
++                        // Missing files can return zeroes even with a successful Result.
++                        throw new RemoteException();
++                    } else {
++                        value = lower == -1 ? upper : 0;
++                    }
++                } else {
++                    if (out.dataAvail() != 4) throw new RemoteException();
++                    value = out.readInt();
++                }
++                if (out.dataAvail() != 0) throw new RemoteException();
++                check();
++                return value;
++            } finally {
++                in.recycle();
++                out.recycle();
++            }
++        }
++    }
++
++    // A durable ownership reservation, never evidence of the current hardware state.
++    // The only permitted prior pair is (-1,-1), so the owner alone encodes recovery.
++    private static final class Journal implements Store {
++        private static final int MAGIC = 0x4e434c01;
++        private final File mPath;
++        private final AtomicFile mFile;
++
++        Journal(File path) {
++            mPath = path;
++            mFile = new AtomicFile(path);
++        }
++
++        @Override
++        public int read() throws IOException {
++            try (DataInputStream in = new DataInputStream(mFile.openRead())) {
++                if (in.readInt() != MAGIC) throw new IOException();
++                int owner = in.readInt();
++                if (owner < NONE || owner > ADAPTIVE || in.readInt() != ~owner || in.read() != -1) {
++                    throw new IOException();
++                }
++                return owner;
++            } catch (FileNotFoundException e) {
++                if (Files.notExists(mPath.toPath(), LinkOption.NOFOLLOW_LINKS)
++                        && Files.notExists(new File(mPath + ".bak").toPath(),
++                                LinkOption.NOFOLLOW_LINKS)) return NONE;
++                throw e;
++            }
++        }
++
++        @Override
++        public void write(int owner) throws IOException {
++            FileOutputStream file = mFile.startWrite();
++            try {
++                DataOutputStream out = new DataOutputStream(file);
++                out.writeInt(MAGIC);
++                out.writeInt(owner);
++                out.writeInt(~owner);
++                out.flush();
++                file.getFD().sync();
++                mFile.finishWrite(file);
++            } catch (IOException | RuntimeException e) {
++                mFile.failWrite(file);
++                throw e;
++            }
++            if (read() != owner) throw new IOException();
++        }
++    }
++}
+diff --git a/frameworks/base/services/core/java/com/android/server/power/NiceChargingService.java b/frameworks/base/services/core/java/com/android/server/power/NiceChargingService.java
+new file mode 100644
+index 0000000..20bbc8f
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/power/NiceChargingService.java
+@@ -0,0 +1,291 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.power;
++
++import android.Manifest;
++import android.app.ActivityManager;
++import android.app.BroadcastOptions;
++import android.content.BroadcastReceiver;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Process;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Slog;
++
++import com.android.server.ServiceThread;
++import com.android.server.power.NiceChargeLimit.Status;
++
++/**
++ * Sole owner of the nice charging policy. Only the foreground system user's Settings
++ * process may request a change. No vendor I/O runs on the system server main thread.
++ */
++public final class NiceChargingService {
++    private static final String TAG = "NiceCharging";
++    private static final String REQUEST = "com.android.settings.nice.CHARGING_REQUEST";
++    private static final String RESPONSE = "com.android.settings.nice.CHARGING_STATUS";
++    private static final String MODE = "nice_charging_mode";
++    private static final String TIME = "nice_charging_ready_minutes";
++    private static final int QUERY = -1;
++    private static final int NORMAL = 0;
++    private static final int FIXED = 1;
++    private static final int CHARGE_NOW = 4;
++    private static final int UNKNOWN = NiceAdaptivePlan.UNAVAILABLE;
++    private static final int RECOVERY = NiceAdaptivePlan.RECOVERY_REQUIRED;
++
++    private final Context mContext;
++    private final ContentResolver mResolver;
++    private final Handler mWorker;
++    private final NiceChargeLimit mLimit;
++    private final NiceAdaptiveCharging mAdaptive;
++    // A late HAL registration has no death callback. Retry saved policy only, with a bound.
++    private static final long[] REBIND_MS = {5_000, 30_000, 120_000};
++    private final Runnable mRebind = this::tryRestore;
++    private int mAttempts;
++    private boolean mStarted;
++    private boolean mUpdating;
++    private long mGeneration;
++
++    /** Called once after the alarm and activity services are ready. */
++    public static void start(Context context) {
++        if (!"nice".equals(Build.DEVICE)) return;
++        ServiceThread thread = new ServiceThread(TAG, Process.THREAD_PRIORITY_BACKGROUND, true);
++        thread.start();
++        Handler worker = new Handler(thread.getLooper());
++        worker.post(() -> {
++            try {
++                new NiceChargingService(context, worker).init();
++            } catch (RuntimeException e) {
++                Slog.e(TAG, "Charging controls unavailable");
++            }
++        });
++    }
++
++    private NiceChargingService(Context context, Handler worker) {
++        mContext = context;
++        mResolver = context.getContentResolver();
++        mWorker = worker;
++        mLimit = new NiceChargeLimit(context);
++        mAdaptive = new NiceAdaptiveCharging(context, worker, mLimit);
++    }
++
++    private void init() {
++        mLimit.setOnBackendChanged(() -> mWorker.post(this::reconnect));
++        mAdaptive.setOnStateChanged(() -> {
++            if (!mUpdating) {
++                if (mAdaptive.getState() == NiceAdaptivePlan.OFF) {
++                    mStarted = false;
++                    report(current());
++                } else if (mStarted) {
++                    report(mAdaptive.getState());
++                }
++            }
++        });
++        mContext.registerReceiverAsUser(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                if (REQUEST.equals(intent.getAction()) && getSentFromUid() == Process.SYSTEM_UID
++                        && "com.android.settings".equals(getSentFromPackage())
++                        && getSendingUserId() == UserHandle.USER_SYSTEM
++                        && ActivityManager.getCurrentUser() == UserHandle.USER_SYSTEM) {
++                    handle(intent);
++                }
++            }
++        }, UserHandle.SYSTEM, new IntentFilter(REQUEST), Manifest.permission.DEVICE_POWER,
++                mWorker, Context.RECEIVER_NOT_EXPORTED);
++        reconnect();
++    }
++
++    private int mode() {
++        return Settings.Global.getInt(mResolver, MODE, NORMAL);
++    }
++
++    private int minutes() {
++        return Settings.Global.getInt(mResolver, TIME, -1);
++    }
++
++    private static boolean adaptive(int mode) {
++        return mode == NiceAdaptivePlan.ALARM || mode == NiceAdaptivePlan.CUSTOM;
++    }
++
++    private void reconnect() {
++        mWorker.removeCallbacks(mRebind);
++        mAttempts = 0;
++        tryRestore();
++    }
++
++    private void tryRestore() {
++        int state = UNKNOWN;
++        try {
++            state = restore();
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "Could not reconcile charging state");
++        }
++        if (state == UNKNOWN && mAttempts < REBIND_MS.length) {
++            mWorker.postDelayed(mRebind, REBIND_MS[mAttempts++]);
++        }
++        report(state);
++    }
++
++    private int restore() {
++        mUpdating = true;
++        try {
++            if (mAdaptive.getState() == RECOVERY) {
++                mAdaptive.onBackendChanged();
++                if (mAdaptive.getState() == RECOVERY) return RECOVERY;
++                mStarted = mAdaptive.getState() != NiceAdaptivePlan.OFF;
++            }
++            int saved = mode();
++            if (adaptive(saved) && mStarted) {
++                mAdaptive.onBackendChanged();
++                return current();
++            }
++            int time = minutes();
++            if (saved < NORMAL || saved > NiceAdaptivePlan.CUSTOM
++                    || (saved == NiceAdaptivePlan.CUSTOM && (time < 0 || time >= 1440))) {
++                return reconcile(NORMAL, -1, true);
++            }
++            return reconcile(saved, time, false);
++        } finally {
++            mUpdating = false;
++        }
++    }
++
++    private void handle(Intent intent) {
++        int state = UNKNOWN;
++        mUpdating = true;
++        try {
++            int request = intent.getIntExtra("mode", QUERY);
++            if (request == QUERY) {
++                state = current();
++            } else if (request == CHARGE_NOW && adaptive(mode()) && mStarted) {
++                mWorker.removeCallbacks(mRebind);
++                mAdaptive.chargeNow();
++                state = mAdaptive.getState();
++            } else if (request == NORMAL || request == FIXED || adaptive(request)) {
++                mWorker.removeCallbacks(mRebind);
++                state = reconcile(request, intent.getIntExtra("minutes", -1), true);
++            }
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "Could not confirm charging request");
++        } finally {
++            mUpdating = false;
++        }
++        report(state, intent.getStringExtra("requestId"));
++    }
++
++    private int current() {
++        if (mAdaptive.getState() == RECOVERY) return RECOVERY;
++        if (adaptive(mode()) && mStarted) {
++            int state = mAdaptive.getState();
++            if (state == NiceAdaptivePlan.HOLDING && mLimit.adaptiveStatus() != Status.HELD) {
++                return UNKNOWN;
++            }
++            return state;
++        }
++        Status status = mLimit.fixedStatus();
++        if (mode() == FIXED && status == Status.HELD) return NiceAdaptivePlan.HOLDING;
++        if (mode() == NORMAL && status == Status.IDLE) return NiceAdaptivePlan.OFF;
++        return UNKNOWN;
++    }
++
++    private int reconcile(int requested, int minutes, boolean changed) {
++        if (requested == NiceAdaptivePlan.CUSTOM && (minutes < 0 || minutes >= 1440)) {
++            return UNKNOWN;
++        }
++        if (requested != NORMAL && requested != FIXED && !adaptive(requested)) return UNKNOWN;
++        // Persist the owner's decision to stop scheduling before attempting a release.
++        // A transient transport failure must not enable adaptive charging on the next boot.
++        boolean savedNormal = true;
++        if (changed && requested == NORMAL) {
++            try {
++                savedNormal = Settings.Global.putInt(mResolver, MODE, NORMAL);
++            } catch (RuntimeException e) {
++                savedNormal = false;
++            }
++        }
++        if (mStarted) {
++            mAdaptive.stop();
++            if (mAdaptive.getState() == RECOVERY) return RECOVERY;
++            mStarted = false;
++        }
++        Status prior = mLimit.adaptiveStatus();
++        if (prior == Status.UNKNOWN) return UNKNOWN;
++        if (prior == Status.HELD && mLimit.releaseAdaptiveHold() != Status.IDLE) {
++            return RECOVERY;
++        }
++        Status fixed = mLimit.fixedStatus();
++        if (fixed != Status.IDLE && fixed != Status.HELD) return UNKNOWN;
++        if (requested != FIXED && fixed == Status.HELD
++                && mLimit.setFixed80(false) != Status.IDLE) return RECOVERY;
++        if (requested == FIXED) {
++            if (fixed != Status.HELD && mLimit.setFixed80(true) != Status.HELD) {
++                return UNKNOWN;
++            }
++            if (changed) {
++                boolean saved = false;
++                try {
++                    saved = Settings.Global.putInt(mResolver, MODE, FIXED);
++                } catch (RuntimeException e) {
++                    Slog.w(TAG, "Could not save charge limit");
++                }
++                if (!saved) {
++                    if (fixed == Status.HELD) return UNKNOWN;
++                    return mLimit.setFixed80(false) == Status.IDLE ? UNKNOWN : RECOVERY;
++                }
++            }
++            return NiceAdaptivePlan.HOLDING;
++        }
++        if (requested == NORMAL) return savedNormal ? NiceAdaptivePlan.OFF : UNKNOWN;
++        if (changed) {
++            if (!Settings.Global.putInt(mResolver, MODE, NORMAL)) return UNKNOWN;
++            if (requested == NiceAdaptivePlan.CUSTOM
++                    && !Settings.Global.putInt(mResolver, TIME, minutes)) return UNKNOWN;
++            if (adaptive(requested) && !Settings.Global.putInt(mResolver, MODE, requested)) {
++                return UNKNOWN;
++            }
++        }
++        if (changed) {
++            mAdaptive.onPolicyChanged();
++        } else {
++            mAdaptive.start();
++        }
++        mStarted = true;
++        return mAdaptive.getState();
++    }
++
++    private void report(int state) {
++        report(state, null);
++    }
++
++    private void report(int state, String requestId) {
++        try {
++            Intent status = new Intent(RESPONSE).setPackage("com.android.settings")
++                    .putExtra("generation", ++mGeneration)
++                    .putExtra("mode", mode()).putExtra("minutes", minutes())
++                    .putExtra("state", state).putExtra("requestId", requestId);
++            BroadcastOptions options = BroadcastOptions.makeBasic();
++            options.setShareIdentityEnabled(true);
++            mContext.sendBroadcastAsUser(status, UserHandle.SYSTEM,
++                    Manifest.permission.DEVICE_POWER, options.toBundle());
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "Charging state unavailable");
++        }
++    }
++}
+diff --git a/frameworks/base/services/java/com/android/server/SystemServer.java b/frameworks/base/services/java/com/android/server/SystemServer.java
+index 996fc88..2d67c84 100644
+--- a/frameworks/base/services/java/com/android/server/SystemServer.java
++++ b/frameworks/base/services/java/com/android/server/SystemServer.java
+@@ -3705,6 +3705,7 @@ public final class SystemServer implements Dumpable {
+             t.traceEnd();
+ 
+             com.android.server.ext.SystemServerExt.init(mSystemContext, mPackageManagerService);
++            com.android.server.power.NiceChargingService.start(mSystemContext);
+         }, t);
+ 
+         t.traceBegin("LockSettingsThirdPartyAppsStarted");
+diff --git a/packages/apps/Settings/res/values/strings.xml b/packages/apps/Settings/res/values/strings.xml
+index 4126009..8509445 100644
+--- a/packages/apps/Settings/res/values/strings.xml
++++ b/packages/apps/Settings/res/values/strings.xml
+@@ -3952,6 +3952,28 @@
+     <!-- About phone, status item title. The status summary for cycle count that's not available. [CHAR LIMIT=40] -->
+     <string name="battery_cycle_count_not_available">Unavailable</string>
+ 
++    <!-- Battery state of health as reported by the device. [CHAR LIMIT=60] -->
++    <string name="battery_health_title">Battery health (estimate)</string>
++
++    <!-- Battery information. The summary reports Android's charging state. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_title">Charging status</string>
++    <!-- Battery information. A full battery may still be plugged in. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_full">Full</string>
++    <!-- Battery information. The battery is supplying power. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_discharging">Discharging</string>
++    <!-- Battery information. Android reports no charging. The reason is unknown. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_not_charging">Not charging</string>
++    <!-- Battery information. Android reports the AC power source. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_ac">Charging on AC power</string>
++    <!-- Battery information. Android reports the USB power source. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_usb">Charging via USB</string>
++    <!-- Battery information. Charger connection class, not a measurement. [CHAR LIMIT=55] -->
++    <string name="nice_battery_info_turbo_connected">Charging · TurboPower connected</string>
++    <!-- Battery information. Android reports wireless charging. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_wireless">Charging wirelessly</string>
++    <!-- Battery information. Android reports charging through a dock. [CHAR LIMIT=40] -->
++    <string name="nice_battery_info_status_dock">Charging via dock</string>
++
+     <!-- SD card & phone storage settings summary. Displayed when the total memory usage is being calculated. Will be replaced with a number like "12.3 GB" when finished calucating. [CHAR LIMIT=30] -->
+     <string name="memory_calculating_size">Calculating\u2026</string>
+ 
+@@ -16941,4 +16963,33 @@
+     <string name="ras_store_description_text">This app store is registered with Android and can install and manage apps on your device. Any app reviews, downloads and updates are managed by the developer.</string>
+     <!-- Learn more text shown on the footer link for registered app stores. [CHAR LIMIT=60] -->
+     <string name="ras_store_learn_more_text">Learn more about registered app stores</string>
++    <!-- Title of the refresh rate page and of its entry on the display page [CHAR LIMIT=30] -->
++    <string name="refresh_rate_title">Refresh rate</string>
++    <!-- Search words for the refresh rate page [CHAR LIMIT=NONE] -->
++    <string name="keywords_refresh_rate">smooth display, smart, balanced, hyper smooth, efficiency, 60 Hz, 90 Hz, 120 Hz</string>
++    <!-- Refresh rate choice: the default [CHAR LIMIT=40] -->
++    <string name="refresh_rate_smart_title">Smart &amp; balanced</string>
++    <!-- Its description. The number is a refresh rate, for example 120 [CHAR LIMIT=NONE] -->
++    <string name="refresh_rate_smart_summary">Up to <xliff:g id="rate" example="120">%1$d</xliff:g> Hz. In dim light a lower rate is held to avoid flicker.</string>
++    <!-- Refresh rate choice: highest rate also in dim light [CHAR LIMIT=40] -->
++    <string name="refresh_rate_hyper_title">Hyper smooth</string>
++    <!-- Its description. The number is a refresh rate, for example 120 [CHAR LIMIT=NONE] -->
++    <string name="refresh_rate_hyper_summary">Up to <xliff:g id="rate" example="120">%1$d</xliff:g> Hz, also in dim light. The screen may flicker there. Can use more battery.</string>
++    <!-- Refresh rate choice: low rate to save battery [CHAR LIMIT=40] -->
++    <string name="refresh_rate_efficiency_title">Efficiency first</string>
++    <!-- Its description. The number is a refresh rate, for example 60 [CHAR LIMIT=NONE] -->
++    <string name="refresh_rate_efficiency_summary">Up to <xliff:g id="rate" example="60">%1$d</xliff:g> Hz, to save battery.</string>
++    <!-- Charging optimization. The vendor controls the actual charge current. -->
++    <string name="nice_charging_title">Charging optimization</string>
++    <string name="nice_charging_checking">Checking charge limit…</string>
++    <string name="nice_charging_normal">Charge to full</string>
++    <string name="nice_charging_cap">Limit charging to 80%</string>
++    <string name="nice_charging_alarm">Adaptive charging for the next alarm</string>
++    <string name="nice_charging_custom">Adaptive charging for a set time</string>
++    <string name="nice_charging_time_summary">Adaptive charging for <xliff:g id="time" example="7 AM">%1$s</xliff:g></string>
++    <string name="nice_charging_finish">Adaptive charging · Limit lifted for this session</string>
++    <string name="nice_charging_adaptive_hold">Adaptive charging · 80% limit set</string>
++    <string name="nice_charging_now">Charge now</string>
++    <string name="nice_charging_recovery">Could not confirm the limit was removed. Choose Charge to full to try again.</string>
++    <string name="nice_charging_unavailable">Charge limit unavailable or unconfirmed</string>
+ </resources>
+diff --git a/packages/apps/Settings/res/xml/battery_info.xml b/packages/apps/Settings/res/xml/battery_info.xml
+index e967eb7..e374ea4 100644
+--- a/packages/apps/Settings/res/xml/battery_info.xml
++++ b/packages/apps/Settings/res/xml/battery_info.xml
+@@ -43,6 +43,20 @@
+         settings:controller="com.android.settings.deviceinfo.batteryinfo.BatteryCycleCountPreferenceController"
+         settings:enableCopying="true"/>
+ 
++    <Preference
++        android:key="battery_info_health"
++        android:title="@string/battery_health_title"
++        android:summary="@string/summary_placeholder"
++        settings:controller="com.android.settings.deviceinfo.batteryinfo.BatteryHealthPreferenceController"
++        settings:enableCopying="true"/>
++
++    <Preference
++        android:key="battery_info_charging_status"
++        android:title="@string/nice_battery_info_status_title"
++        android:summary="@string/summary_placeholder"
++        settings:controller="com.android.settings.deviceinfo.batteryinfo.BatteryChargingStatusPreferenceController"
++        settings:enableCopying="true"/>
++
+     <com.android.settingslib.widget.FooterPreference
+         android:key="battery_info_footer"
+         android:title="@string/battery_cycle_count_footer"
+diff --git a/packages/apps/Settings/res/xml/display_settings.xml b/packages/apps/Settings/res/xml/display_settings.xml
+index 00f0e41..3667054 100644
+--- a/packages/apps/Settings/res/xml/display_settings.xml
++++ b/packages/apps/Settings/res/xml/display_settings.xml
+@@ -189,6 +189,13 @@
+             android:summary="@string/peak_refresh_rate_summary"
+             settings:controller="com.android.settings.display.PeakRefreshRatePreferenceController"/>
+ 
++        <Preference
++            android:key="refresh_rate"
++            android:title="@string/refresh_rate_title"
++            android:fragment="com.android.settings.display.RefreshRateFragment"
++            settings:keywords="@string/keywords_refresh_rate"
++            settings:controller="com.android.settings.display.RefreshRatePreferenceController"/>
++
+         <SwitchPreferenceCompat
+             android:key="touch_sensitivity"
+             android:title="@string/touch_sensitivity_title"
+diff --git a/packages/apps/Settings/res/xml/power_usage_summary.xml b/packages/apps/Settings/res/xml/power_usage_summary.xml
+index 554cfe3..4c17130 100644
+--- a/packages/apps/Settings/res/xml/power_usage_summary.xml
++++ b/packages/apps/Settings/res/xml/power_usage_summary.xml
+@@ -83,6 +83,12 @@
+ 
+     <com.android.settingslib.widget.UntitledPreferenceCategory
+         android:key="charging_optimization_category">
++        <Preference
++            android:key="nice_charging_policy"
++            android:title="@string/nice_charging_title"
++            android:persistent="false"
++            settings:keywords="@string/charge_limit_indexing_keywords"
++            settings:controller="com.android.settings.fuelgauge.NiceChargingPreferenceController" />
+         <Preference
+             android:fragment="com.android.settings.fuelgauge.BatteryChargingOptimizationFragment"
+             android:key="charging_optimization"
+diff --git a/packages/apps/Settings/res/xml/refresh_rate_settings.xml b/packages/apps/Settings/res/xml/refresh_rate_settings.xml
+new file mode 100644
+index 0000000..09e9981
+--- /dev/null
++++ b/packages/apps/Settings/res/xml/refresh_rate_settings.xml
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    Copyright (C) 2026 The Android Open Source Project
++
++    Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
++    except in compliance with the License. You may obtain a copy of the License at
++
++         http://www.apache.org/licenses/LICENSE-2.0
++
++    Unless required by applicable law or agreed to in writing, software distributed under the
++    License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++    KIND, either express or implied. See the License for the specific language governing
++    permissions and limitations under the License.
++-->
++<PreferenceScreen
++    xmlns:android="http://schemas.android.com/apk/res/android"
++    android:key="refresh_rate_settings"
++    android:title="@string/refresh_rate_title" />
+diff --git a/packages/apps/Settings/src/com/android/settings/applications/ApplicationFeatureProviderImpl.java b/packages/apps/Settings/src/com/android/settings/applications/ApplicationFeatureProviderImpl.java
+index 03d3fc7..11dff4b 100644
+--- a/packages/apps/Settings/src/com/android/settings/applications/ApplicationFeatureProviderImpl.java
++++ b/packages/apps/Settings/src/com/android/settings/applications/ApplicationFeatureProviderImpl.java
+@@ -221,7 +221,7 @@ public class ApplicationFeatureProviderImpl implements ApplicationFeatureProvide
+                 "app.vanadium.webview",
+ 
+                 // Only bundled camera can handle some of camera intents
+-                "app.grapheneos.camera",
++                "app.nice.camera",
+ 
+                 // Disabling GmsCompat app breaks the GmsCompat layer
+                 com.android.internal.gmscompat.GmsCompatApp.PKG_NAME,
+diff --git a/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollEnrollingView.java b/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollEnrollingView.java
+index 35b2783..fa6b7d6 100644
+--- a/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollEnrollingView.java
++++ b/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollEnrollingView.java
+@@ -173,13 +173,26 @@ public class UdfpsEnrollEnrollingView extends GlifLayout {
+                 - udfpsProgressView.getPaddingBottom() + 2 /* reserved for more space */;
+         final int footerBarTop = getOnScreenPositionTop(allContent) + allContent.getHeight()
+                 - (footerBarHeight + navigationBarHeight);
++        // In landscape the footer bar is not below the sensor.
++        final int bottomLimit = mIsLandscape ? footerBarTop : getProgressBottomLimit(
++                mUdfpsEnrollView.getOverlayParams().getSensorBounds().bottom, footerBarTop,
++                mWindowManager.getMaximumWindowMetrics().getBounds().bottom - navigationBarHeight);
+ 
+-        if (udfpsProgressDrawableBottom > footerBarTop) {
+-            int adjustPadding = udfpsProgressDrawableBottom - footerBarTop;
++        if (udfpsProgressDrawableBottom > bottomLimit) {
++            int adjustPadding = udfpsProgressDrawableBottom - bottomLimit;
+             setDecreasePadding(adjustPadding);
+         }
+     }
+ 
++    /**
++     * The progress ring stays above the footer bar. If the sensor itself reaches into the bar no
++     * ring fits there, so it may use the space down to the navigation bar.
++     */
++    @VisibleForTesting
++    static int getProgressBottomLimit(int sensorBottom, int footerBarTop, int navigationBarTop) {
++        return sensorBottom > footerBarTop ? navigationBarTop : footerBarTop;
++    }
++
+     private int getOnScreenPositionTop(View view) {
+         int [] location = new int[2];
+         view.getLocationOnScreen(location);
+@@ -272,7 +285,7 @@ public class UdfpsEnrollEnrollingView extends GlifLayout {
+         initUdfpsEnrollView(udfpsProps, udfpsEnrollHelper);
+ 
+         if (!mIsLandscape) {
+-            adjustPortraitPaddings();
++            moveEnrollViewAboveFooterBar();
+         } else if (mShouldUseReverseLandscape) {
+             swapHeaderAndContent();
+         }
+@@ -329,27 +342,12 @@ public class UdfpsEnrollEnrollingView extends GlifLayout {
+         mUdfpsEnrollView.setEnrollHelper(udfpsEnrollHelper);
+     }
+ 
+-    private void adjustPortraitPaddings() {
+-        // In the portrait mode, layout_container's height is 0, so it's
+-        // always shown at the bottom of the screen.
+-        final FrameLayout portraitLayoutContainer = findViewById(R.id.layout_container);
+-
+-        // In the portrait mode, the title and lottie animation view may
+-        // overlap when title needs three lines, so adding some paddings
+-        // between them, and adjusting the fp progress view here accordingly.
+-        final int layoutLottieAnimationPadding = (int) getResources()
+-                .getDimension(R.dimen.udfps_lottie_padding_top);
+-        portraitLayoutContainer.setPadding(0,
+-                layoutLottieAnimationPadding, 0, 0);
+-        final ImageView progressView = mUdfpsEnrollView.findViewById(
+-                R.id.udfps_enroll_animation_fp_progress_view);
+-        progressView.setPadding(0, -(layoutLottieAnimationPadding),
+-                0, layoutLottieAnimationPadding);
+-        final ImageView fingerprintView = mUdfpsEnrollView.findViewById(
+-                R.id.udfps_enroll_animation_fp_view);
+-        fingerprintView.setPadding(0, -layoutLottieAnimationPadding,
+-                0, layoutLottieAnimationPadding);
+-
++    private void moveEnrollViewAboveFooterBar() {
++        // The sensor can reach into the footer bar, where the scrolling content is cut off. Draw
++        // the enroll view in the outermost layout instead, which covers the whole screen.
++        ((ViewGroup) mUdfpsEnrollView.getParent()).removeView(mUdfpsEnrollView);
++        final FrameLayout allContent = findViewById(R.id.suc_layout_status);
++        allContent.addView(mUdfpsEnrollView);
+     }
+ 
+     private void setOnHoverListener() {
+diff --git a/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollView.java b/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollView.java
+index 0c80b48..e3d6918 100644
+--- a/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollView.java
++++ b/packages/apps/Settings/src/com/android/settings/biometrics/fingerprint/UdfpsEnrollView.java
+@@ -173,8 +173,9 @@ public class UdfpsEnrollView extends FrameLayout implements UdfpsEnrollHelper.Li
+         if (rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) {
+             final int[] coords = parentView.getLocationOnScreen();
+             final int parentLeft = coords[0];
+-            final int parentTop = coords[1];
+-            final int parentRight = parentLeft + parentView.getWidth();
++            final int parentTop = coords[1] + parentView.getPaddingTop();
++            final int parentRight = parentLeft + parentView.getWidth()
++                    - parentView.getPaddingRight();
+             params.gravity = Gravity.RIGHT | Gravity.TOP;
+             final int rightMargin = parentRight - rotatedBounds.right - getPaddingX();
+             final int topMargin = rotatedBounds.top - parentTop - getPaddingY();
+diff --git a/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryChargingStatusPreferenceController.java b/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryChargingStatusPreferenceController.java
+new file mode 100644
+index 0000000..01b2e6a
+--- /dev/null
++++ b/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryChargingStatusPreferenceController.java
+@@ -0,0 +1,211 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.settings.deviceinfo.batteryinfo;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.BatteryManager;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.PowerManager;
++import android.os.SystemClock;
++
++import androidx.annotation.StringRes;
++import androidx.preference.Preference;
++import androidx.preference.PreferenceScreen;
++
++import com.android.settings.R;
++import com.android.settings.core.BasePreferenceController;
++import com.android.settingslib.core.lifecycle.LifecycleObserver;
++import com.android.settingslib.core.lifecycle.events.OnStart;
++import com.android.settingslib.core.lifecycle.events.OnStop;
++import com.android.settingslib.utils.ThreadUtils;
++
++/** Shows the current battery state and Android's power source while the page is visible. */
++public final class BatteryChargingStatusPreferenceController extends BasePreferenceController
++        implements LifecycleObserver, OnStart, OnStop {
++    // Query only while this page shows wired charging. Expire the extra label on a stalled read.
++    private static final long POLL_MS = 5_000;
++    private static final long EXPIRY_MS = 2 * POLL_MS;
++    private final Handler mMain = new Handler(Looper.getMainLooper());
++    @StringRes private int mOrdinary = R.string.battery_cycle_count_not_available;
++    private int mGeneration;
++    private boolean mReading;
++    private final Runnable mPoll = this::requestChargeClass;
++    private final Runnable mExpire = () -> show(mOrdinary);
++    private Preference mPreference;
++    private BroadcastReceiver mReceiver;
++    @StringRes private int mSummary = R.string.battery_cycle_count_not_available;
++
++    public BatteryChargingStatusPreferenceController(Context context, String key) {
++        super(context, key);
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        return AVAILABLE;
++    }
++
++    @Override
++    public void displayPreference(PreferenceScreen screen) {
++        super.displayPreference(screen);
++        mPreference = screen.findPreference(getPreferenceKey());
++    }
++
++    @Override
++    public CharSequence getSummary() {
++        return mContext.getText(mSummary);
++    }
++
++    @Override
++    public void onStart() {
++        if (mReceiver != null || mPreference == null) {
++            return;
++        }
++        // A new receiver per start prevents a delayed delivery from a previous visit.
++        final BroadcastReceiver receiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                if (mReceiver == this) {
++                    refresh(intent);
++                }
++            }
++        };
++        final Intent current = mContext.registerReceiver(receiver,
++                new IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED);
++        mReceiver = receiver;
++        refresh(current);
++    }
++
++    @Override
++    public void onStop() {
++        if (mReceiver != null) {
++            final BroadcastReceiver receiver = mReceiver;
++            mReceiver = null;
++            mContext.unregisterReceiver(receiver);
++        }
++        cancelChargeClass();
++        mSummary = R.string.battery_cycle_count_not_available;
++    }
++
++    private void cancelChargeClass() {
++        mGeneration++;
++        mMain.removeCallbacks(mPoll);
++        mMain.removeCallbacks(mExpire);
++    }
++
++    private void refresh(Intent intent) {
++        cancelChargeClass();
++        mOrdinary = summaryFor(intent);
++        show(mOrdinary);
++        requestChargeClass();
++    }
++
++    private void show(@StringRes int summary) {
++        mSummary = summary;
++        updateState(mPreference);
++    }
++
++    private void requestChargeClass() {
++        if (mReceiver == null || mReading || !"nice".equals(Build.DEVICE)) {
++            return;
++        }
++        final int plug;
++        if (mOrdinary == R.string.nice_battery_info_status_ac) {
++            plug = BatteryManager.BATTERY_PLUGGED_AC;
++        } else if (mOrdinary == R.string.nice_battery_info_status_usb) {
++            plug = BatteryManager.BATTERY_PLUGGED_USB;
++        } else {
++            return;
++        }
++        final int generation = mGeneration;
++        final long started = SystemClock.elapsedRealtime();
++        mReading = true;
++        ThreadUtils.postOnBackgroundThread(() -> {
++            final boolean turbo = hasTurboCharger(plug);
++            mMain.post(() -> {
++                mReading = false;
++                if (generation != mGeneration) {
++                    // A newer sticky status or page visit invalidated the old transaction.
++                    requestChargeClass();
++                    return;
++                }
++                mMain.removeCallbacks(mExpire);
++                if (turbo && SystemClock.elapsedRealtime() - started < POLL_MS) {
++                    show(R.string.nice_battery_info_turbo_connected);
++                    mMain.postDelayed(mExpire, EXPIRY_MS);
++                } else {
++                    show(mOrdinary);
++                }
++                mMain.postDelayed(mPoll, POLL_MS);
++            });
++        });
++    }
++
++    private boolean hasTurboCharger(int plug) {
++        try {
++            final BatteryManager battery = mContext.getSystemService(BatteryManager.class);
++            final PowerManager power = mContext.getSystemService(PowerManager.class);
++            if (battery == null || power == null || !power.isInteractive()
++                    || power.getCurrentThermalStatus() != PowerManager.THERMAL_STATUS_NONE) {
++                return false;
++            }
++            // The battery query can block while the screen or thermal status changes.
++            return battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_NICE_TURBO_PLUG)
++                    == plug && power.isInteractive()
++                    && power.getCurrentThermalStatus() == PowerManager.THERMAL_STATUS_NONE;
++        } catch (RuntimeException ignored) {
++            // Missing service or permission. Keep the ordinary Android status.
++            return false;
++        }
++    }
++
++    @StringRes
++    static int summaryFor(Intent intent) {
++        if (intent == null || !Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())
++                || !intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false)) {
++            return R.string.battery_cycle_count_not_available;
++        }
++        final int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS,
++                BatteryManager.BATTERY_STATUS_UNKNOWN);
++        switch (status) {
++            case BatteryManager.BATTERY_STATUS_FULL:
++                return R.string.nice_battery_info_status_full;
++            case BatteryManager.BATTERY_STATUS_DISCHARGING:
++                return R.string.nice_battery_info_status_discharging;
++            case BatteryManager.BATTERY_STATUS_NOT_CHARGING:
++                return R.string.nice_battery_info_status_not_charging;
++            case BatteryManager.BATTERY_STATUS_CHARGING:
++                // A connected charger alone says nothing about charge current or speed.
++                switch (intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)) {
++                    case BatteryManager.BATTERY_PLUGGED_AC:
++                        return R.string.nice_battery_info_status_ac;
++                    case BatteryManager.BATTERY_PLUGGED_USB:
++                        return R.string.nice_battery_info_status_usb;
++                    case BatteryManager.BATTERY_PLUGGED_WIRELESS:
++                        return R.string.nice_battery_info_status_wireless;
++                    case BatteryManager.BATTERY_PLUGGED_DOCK:
++                        return R.string.nice_battery_info_status_dock;
++                    default:
++                        return R.string.battery_cycle_count_not_available;
++                }
++            default:
++                return R.string.battery_cycle_count_not_available;
++        }
++    }
++}
+diff --git a/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryHealthPreferenceController.java b/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryHealthPreferenceController.java
+new file mode 100644
+index 0000000..9b6ffb9
+--- /dev/null
++++ b/packages/apps/Settings/src/com/android/settings/deviceinfo/batteryinfo/BatteryHealthPreferenceController.java
+@@ -0,0 +1,52 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
++ * except in compliance with the License. You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the
++ * License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the specific language governing
++ * permissions and limitations under the License.
++ */
++
++package com.android.settings.deviceinfo.batteryinfo;
++
++import android.content.Context;
++import android.os.BatteryManager;
++
++import com.android.settings.R;
++import com.android.settings.core.BasePreferenceController;
++import com.android.settingslib.Utils;
++
++/** Displays the battery state of health reported by the device. */
++public class BatteryHealthPreferenceController extends BasePreferenceController {
++
++    public BatteryHealthPreferenceController(Context context, String key) {
++        super(context, key);
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        // Keep the row visible so a later update can replace a stale estimate.
++        return AVAILABLE;
++    }
++
++    @Override
++    public CharSequence getSummary() {
++        final BatteryManager manager = mContext.getSystemService(BatteryManager.class);
++        if (manager != null) {
++            final int health;
++            try {
++                health = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATE_OF_HEALTH);
++            } catch (RuntimeException e) {
++                // BatteryManager can rethrow a failed service call from system_server.
++                return mContext.getText(R.string.battery_cycle_count_not_available);
++            }
++            if (health >= 1 && health <= 100) {
++                return Utils.formatPercentage(health);
++            }
++        }
++        return mContext.getText(R.string.battery_cycle_count_not_available);
++    }
++}
+diff --git a/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRatePreferenceController.java b/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRatePreferenceController.java
+index a880423..40285ea 100644
+--- a/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRatePreferenceController.java
++++ b/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRatePreferenceController.java
+@@ -88,7 +88,8 @@ public class PeakRefreshRatePreferenceController extends TogglePreferenceControl
+ 
+     @Override
+     public int getAvailabilityStatus() {
+-        if (mContext.getResources().getBoolean(R.bool.config_show_smooth_display)) {
++        if (mContext.getResources().getBoolean(R.bool.config_show_smooth_display)
++                && !RefreshRateFragment.isAvailable(mContext)) {
+             return mPeakRefreshRate > DEFAULT_REFRESH_RATE ? AVAILABLE : UNSUPPORTED_ON_DEVICE;
+         } else {
+             return UNSUPPORTED_ON_DEVICE;
+diff --git a/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRateSwitchPreference.kt b/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRateSwitchPreference.kt
+index 2279bcf..47cffac 100644
+--- a/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRateSwitchPreference.kt
++++ b/packages/apps/Settings/src/com/android/settings/display/PeakRefreshRateSwitchPreference.kt
+@@ -84,6 +84,7 @@ class PeakRefreshRateSwitchPreference :
+ 
+     override fun isAvailable(context: Context) =
+         context.resources.getBoolean(R.bool.config_show_smooth_display) &&
++            !RefreshRateFragment.isAvailable(context) &&
+             context.peakRefreshRate > DEFAULT_REFRESH_RATE
+ 
+     override fun getSummary(context: Context): CharSequence? =
+diff --git a/packages/apps/Settings/src/com/android/settings/display/RefreshRateFragment.java b/packages/apps/Settings/src/com/android/settings/display/RefreshRateFragment.java
+new file mode 100644
+index 0000000..93cec3b
+--- /dev/null
++++ b/packages/apps/Settings/src/com/android/settings/display/RefreshRateFragment.java
+@@ -0,0 +1,178 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
++ * except in compliance with the License. You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the
++ * License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the specific language governing
++ * permissions and limitations under the License.
++ */
++
++package com.android.settings.display;
++
++import static com.android.internal.display.RefreshRateSettingsUtils.DEFAULT_REFRESH_RATE;
++import static com.android.internal.display.RefreshRateSettingsUtils.findHighestRefreshRateForDefaultDisplay;
++
++import android.app.settings.SettingsEnums;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.graphics.drawable.Drawable;
++import android.hardware.display.DisplayManager;
++import android.provider.DeviceConfig;
++import android.provider.Settings;
++
++import com.android.settings.R;
++import com.android.settings.search.BaseSearchIndexProvider;
++import com.android.settings.widget.RadioButtonPickerFragment;
++import com.android.settingslib.search.SearchIndexable;
++import com.android.settingslib.widget.CandidateInfo;
++import com.android.settingslib.widget.SelectorWithWidgetPreference;
++
++import java.util.List;
++
++/** Three refresh rate choices in place of the smooth display switch, where the device opts in. */
++@SearchIndexable
++public class RefreshRateFragment extends RadioButtonPickerFragment {
++
++    static final String SMART = "refresh_rate_smart";
++    static final String HYPER = "refresh_rate_hyper";
++    static final String EFFICIENCY = "refresh_rate_efficiency";
++
++    static boolean isAvailable(Context context) {
++        return context.getResources().getBoolean(
++                com.android.internal.R.bool.config_supportsPeakRefreshRateInDimLight)
++                && findHighestRefreshRateForDefaultDisplay(context) > DEFAULT_REFRESH_RATE;
++    }
++
++    /** @return the stored choice, or an empty string if the stored rate is none of the three. */
++    static String getChoice(Context context) {
++        final ContentResolver cr = context.getContentResolver();
++        final float peak = Settings.System.getFloat(cr, Settings.System.PEAK_REFRESH_RATE,
++                DeviceConfig.getFloat(DeviceConfig.NAMESPACE_DISPLAY_MANAGER,
++                        DisplayManager.DeviceConfig.KEY_PEAK_REFRESH_RATE_DEFAULT,
++                        context.getResources().getInteger(
++                                com.android.internal.R.integer.config_defaultPeakRefreshRate)));
++        if (Math.abs(peak - DEFAULT_REFRESH_RATE) < 0.1f) {
++            return EFFICIENCY;
++        }
++        final float highest = findHighestRefreshRateForDefaultDisplay(context);
++        if (peak == Float.POSITIVE_INFINITY || Math.abs(peak - highest) < 0.1f) {
++            return Settings.System.getInt(cr,
++                    Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, 0) == 1 ? HYPER : SMART;
++        }
++        return "";
++    }
++
++    /**
++     * Clear the dim-light override before changing the peak. A partial transition
++     * between Hyper and Efficiency may leave Smart selected. Only an explicit
++     * Hyper request can re-enable the override after the peak write succeeds.
++     */
++    static boolean setChoice(Context context, String choice) {
++        if (!SMART.equals(choice) && !HYPER.equals(choice) && !EFFICIENCY.equals(choice)) {
++            return false;
++        }
++        final ContentResolver cr = context.getContentResolver();
++        final float peak = EFFICIENCY.equals(choice)
++                ? DEFAULT_REFRESH_RATE : Float.POSITIVE_INFINITY;
++        final float stored = Settings.System.getFloat(cr, Settings.System.PEAK_REFRESH_RATE, -1f);
++        if ((stored == peak || (peak == Float.POSITIVE_INFINITY && stored > DEFAULT_REFRESH_RATE
++                && Math.abs(stored - findHighestRefreshRateForDefaultDisplay(context)) < 0.1f))
++                && Settings.System.getInt(cr, Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT,
++                        -1) == (HYPER.equals(choice) ? 1 : 0)) {
++            return true;
++        }
++        return Settings.System.putInt(cr, Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, 0)
++                && Settings.System.putFloat(cr, Settings.System.PEAK_REFRESH_RATE, peak)
++                && (!HYPER.equals(choice) || Settings.System.putInt(cr,
++                        Settings.System.KEEP_PEAK_REFRESH_RATE_IN_DIM_LIGHT, 1));
++    }
++
++    static CharSequence getTitle(Context context, String choice) {
++        return switch (choice) {
++            case SMART -> context.getText(R.string.refresh_rate_smart_title);
++            case HYPER -> context.getText(R.string.refresh_rate_hyper_title);
++            case EFFICIENCY -> context.getText(R.string.refresh_rate_efficiency_title);
++            default -> null;
++        };
++    }
++
++    @Override
++    protected int getPreferenceScreenResId() {
++        return R.xml.refresh_rate_settings;
++    }
++
++    @Override
++    protected List<? extends CandidateInfo> getCandidates() {
++        return List.of(new Choice(SMART), new Choice(HYPER), new Choice(EFFICIENCY));
++    }
++
++    @Override
++    public void bindPreferenceExtra(SelectorWithWidgetPreference pref, String key,
++            CandidateInfo info, String defaultKey, String systemDefaultKey) {
++        final int highest = Math.round(findHighestRefreshRateForDefaultDisplay(getContext()));
++        pref.setSummary(switch (key) {
++            case SMART -> getString(R.string.refresh_rate_smart_summary, highest);
++            case HYPER -> getString(R.string.refresh_rate_hyper_summary, highest);
++            default -> getString(R.string.refresh_rate_efficiency_summary,
++                    Math.round(DEFAULT_REFRESH_RATE));
++        });
++    }
++
++    @Override
++    protected String getDefaultKey() {
++        return getChoice(getContext());
++    }
++
++    @Override
++    protected boolean setDefaultKey(String key) {
++        return setChoice(getContext(), key);
++    }
++
++    @Override
++    protected void onSelectionPerformed(boolean success) {
++        // After a failed write, show what is really stored.
++        updateCheckedState(getDefaultKey());
++    }
++
++    @Override
++    public int getMetricsCategory() {
++        return SettingsEnums.DISPLAY;
++    }
++
++    private class Choice extends CandidateInfo {
++        private final String mKey;
++
++        Choice(String key) {
++            super(/* enabled= */ true);
++            mKey = key;
++        }
++
++        @Override
++        public CharSequence loadLabel() {
++            return getTitle(getContext(), mKey);
++        }
++
++        @Override
++        public Drawable loadIcon() {
++            return null;
++        }
++
++        @Override
++        public String getKey() {
++            return mKey;
++        }
++    }
++
++    public static final BaseSearchIndexProvider SEARCH_INDEX_DATA_PROVIDER =
++            new BaseSearchIndexProvider(R.xml.refresh_rate_settings) {
++                @Override
++                protected boolean isPageSearchEnabled(Context context) {
++                    return RefreshRateFragment.isAvailable(context);
++                }
++            };
++}
+diff --git a/packages/apps/Settings/src/com/android/settings/display/RefreshRatePreferenceController.java b/packages/apps/Settings/src/com/android/settings/display/RefreshRatePreferenceController.java
+new file mode 100644
+index 0000000..975642b
+--- /dev/null
++++ b/packages/apps/Settings/src/com/android/settings/display/RefreshRatePreferenceController.java
+@@ -0,0 +1,37 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
++ * except in compliance with the License. You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the
++ * License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the specific language governing
++ * permissions and limitations under the License.
++ */
++
++package com.android.settings.display;
++
++import android.content.Context;
++
++import com.android.settings.core.BasePreferenceController;
++
++/** Entry for {@link RefreshRateFragment} on the display page, with the choice as its summary. */
++public class RefreshRatePreferenceController extends BasePreferenceController {
++
++    public RefreshRatePreferenceController(Context context, String key) {
++        super(context, key);
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        return RefreshRateFragment.isAvailable(mContext) ? AVAILABLE : UNSUPPORTED_ON_DEVICE;
++    }
++
++    @Override
++    public CharSequence getSummary() {
++        return RefreshRateFragment.getTitle(mContext, RefreshRateFragment.getChoice(mContext));
++    }
++}
+diff --git a/packages/apps/Settings/src/com/android/settings/fuelgauge/NiceChargingPreferenceController.java b/packages/apps/Settings/src/com/android/settings/fuelgauge/NiceChargingPreferenceController.java
+new file mode 100644
+index 0000000..07b51ec
+--- /dev/null
++++ b/packages/apps/Settings/src/com/android/settings/fuelgauge/NiceChargingPreferenceController.java
+@@ -0,0 +1,259 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.settings.fuelgauge;
++
++import android.Manifest;
++import android.app.AlertDialog;
++import android.app.BroadcastOptions;
++import android.app.Dialog;
++import android.app.TimePickerDialog;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.Process;
++import android.os.UserHandle;
++import android.text.format.DateFormat;
++
++import androidx.preference.Preference;
++import androidx.preference.PreferenceScreen;
++
++import com.android.settings.R;
++import com.android.settings.core.BasePreferenceController;
++import com.android.settings.ext.ExtSettingControllerHelper;
++import com.android.settingslib.core.lifecycle.LifecycleObserver;
++import com.android.settingslib.core.lifecycle.events.OnStart;
++import com.android.settingslib.core.lifecycle.events.OnStop;
++
++import java.util.Calendar;
++import java.util.Objects;
++import java.util.UUID;
++
++/** Device-wide charging controls for the owner. No direct hardware access in Settings. */
++public final class NiceChargingPreferenceController extends BasePreferenceController
++        implements LifecycleObserver, OnStart, OnStop {
++    private static final String REQUEST = "com.android.settings.nice.CHARGING_REQUEST";
++    private static final String RESPONSE = "com.android.settings.nice.CHARGING_STATUS";
++    private static final int QUERY = -1;
++    private static final int NORMAL = 0;
++    private static final int FIXED = 1;
++    private static final int ALARM = 2;
++    private static final int CUSTOM = 3;
++    private static final int CHARGE_NOW = 4;
++    private static final int OFF = 0;
++    private static final int WAITING = 1;
++    private static final int HOLDING = 2;
++    private static final int FINISHING = 3;
++    private static final int UNKNOWN = 4;
++    private static final int RECOVERY = 5;
++
++    private Preference mPreference;
++    private Dialog mDialog;
++    private BroadcastReceiver mReceiver;
++    private int mMode = QUERY;
++    private int mState = UNKNOWN;
++    private int mMinutes = -1;
++    private String mRequestId;
++    private long mLastGeneration;
++    private final Handler mMain = new Handler(Looper.getMainLooper());
++    private Runnable mTimeout;
++
++    public NiceChargingPreferenceController(Context context, String key) {
++        super(context, key);
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        return "nice".equals(Build.DEVICE)
++                ? ExtSettingControllerHelper.getGlobalSettingAvailability(mContext)
++                : UNSUPPORTED_ON_DEVICE;
++    }
++
++    @Override
++    public void displayPreference(PreferenceScreen screen) {
++        super.displayPreference(screen);
++        mPreference = screen.findPreference(getPreferenceKey());
++    }
++
++    @Override
++    public void onStart() {
++        if (mPreference == null || mReceiver != null || !isAvailable()) return;
++        mReceiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                if (mReceiver != this || !RESPONSE.equals(intent.getAction())
++                        || getSentFromUid() != Process.SYSTEM_UID
++                        || !"android".equals(getSentFromPackage())
++                        || getSendingUserId() != UserHandle.USER_SYSTEM
++                        || !Objects.equals(mRequestId, intent.getStringExtra("requestId"))) {
++                    return;
++                }
++                long generation = intent.getLongExtra("generation", 0);
++                if (generation <= mLastGeneration) return;
++                mLastGeneration = generation;
++                update(intent.getIntExtra("mode", QUERY), intent.getIntExtra("state", UNKNOWN),
++                        intent.getIntExtra("minutes", -1));
++            }
++        };
++        mContext.registerReceiver(mReceiver, new IntentFilter(RESPONSE),
++                Manifest.permission.DEVICE_POWER, mMain, Context.RECEIVER_NOT_EXPORTED);
++        request(QUERY, -1);
++    }
++
++    @Override
++    public void onStop() {
++        if (mReceiver != null) {
++            mContext.unregisterReceiver(mReceiver);
++            mReceiver = null;
++        }
++        cancelTimeout();
++        if (mDialog != null) {
++            mDialog.dismiss();
++            mDialog = null;
++        }
++        mRequestId = null;
++        mLastGeneration = 0;
++        mMode = QUERY;
++        mState = UNKNOWN;
++    }
++
++    private void update(int mode, int state, int minutes) {
++        cancelTimeout();
++        mRequestId = null;
++        mMode = mode;
++        mState = state;
++        mMinutes = minutes;
++        mPreference.setEnabled(true);
++        mPreference.setSummary(getSummary());
++    }
++
++    private void cancelTimeout() {
++        if (mTimeout != null) {
++            mMain.removeCallbacks(mTimeout);
++            mTimeout = null;
++        }
++    }
++
++    private void request(int mode, int minutes) {
++        if (mReceiver == null || mRequestId != null || !isAvailable()) return;
++        sendRequest(mode, minutes, true);
++    }
++
++    private void sendRequest(int mode, int minutes, boolean refreshOnTimeout) {
++        final BroadcastReceiver receiver = mReceiver;
++        final String id = UUID.randomUUID().toString();
++        mRequestId = id;
++        mPreference.setEnabled(false);
++        mPreference.setSummary(R.string.nice_charging_checking);
++        mTimeout = () -> {
++            if (mReceiver != receiver || !id.equals(mRequestId)) return;
++            cancelTimeout();
++            if (refreshOnTimeout && isAvailable()) {
++                // A slow command may already have succeeded. Read back once, never replay it.
++                sendRequest(QUERY, -1, false);
++            } else {
++                update(QUERY, UNKNOWN, -1);
++            }
++        };
++        if (!mMain.postDelayed(mTimeout, 5000)) {
++            update(QUERY, UNKNOWN, -1);
++            return;
++        }
++        Intent request = new Intent(REQUEST).setPackage("android")
++                .putExtra("mode", mode).putExtra("minutes", minutes)
++                .putExtra("requestId", id);
++        BroadcastOptions options = BroadcastOptions.makeBasic();
++        options.setShareIdentityEnabled(true);
++        try {
++            mContext.sendBroadcast(request, Manifest.permission.DEVICE_POWER, options.toBundle());
++        } catch (SecurityException e) {
++            update(QUERY, UNKNOWN, -1);
++        }
++    }
++
++    @Override
++    public CharSequence getSummary() {
++        if (mRequestId != null) return mContext.getText(R.string.nice_charging_checking);
++        if (mState == RECOVERY) return mContext.getText(R.string.nice_charging_recovery);
++        if (mMode == NORMAL && mState == OFF) return mContext.getText(R.string.nice_charging_normal);
++        if (mMode == FIXED && mState == HOLDING) return mContext.getText(R.string.nice_charging_cap);
++        if ((mMode == ALARM || mMode == CUSTOM) && mState >= WAITING && mState <= FINISHING) {
++            if (mState == FINISHING) return mContext.getText(R.string.nice_charging_finish);
++            if (mState == HOLDING) return mContext.getText(R.string.nice_charging_adaptive_hold);
++            if (mMode == ALARM) return mContext.getText(R.string.nice_charging_alarm);
++            if (mMinutes >= 0 && mMinutes < 1440) {
++                Calendar time = Calendar.getInstance();
++                time.set(Calendar.HOUR_OF_DAY, mMinutes / 60);
++                time.set(Calendar.MINUTE, mMinutes % 60);
++                return mContext.getString(R.string.nice_charging_time_summary,
++                        DateFormat.getTimeFormat(mContext).format(time.getTime()));
++            }
++        }
++        return mContext.getText(R.string.nice_charging_unavailable);
++    }
++
++    @Override
++    public boolean handlePreferenceTreeClick(Preference preference) {
++        if (!getPreferenceKey().equals(preference.getKey()) || mReceiver == null || mRequestId != null) {
++            return false;
++        }
++        if (mDialog != null && mDialog.isShowing()) return true;
++        CharSequence[] choices = {
++                mContext.getText(R.string.nice_charging_normal),
++                mContext.getText(R.string.nice_charging_cap),
++                mContext.getText(R.string.nice_charging_alarm),
++                mContext.getText(R.string.nice_charging_custom)
++        };
++        boolean valid = switch (mMode) {
++            case NORMAL -> mState == OFF;
++            case FIXED -> mState == HOLDING;
++            case ALARM -> mState >= WAITING && mState <= FINISHING;
++            case CUSTOM -> mState >= WAITING && mState <= FINISHING
++                    && mMinutes >= 0 && mMinutes < 1440;
++            default -> false;
++        };
++        int selected = valid ? mMode : QUERY;
++        AlertDialog.Builder builder = new AlertDialog.Builder(mContext)
++                .setTitle(R.string.nice_charging_title)
++                .setSingleChoiceItems(choices, selected, (dialog, which) -> {
++                    dialog.dismiss();
++                    if (which == CUSTOM) {
++                        selectTime();
++                    } else {
++                        request(which, -1);
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null);
++        if ((mMode == ALARM || mMode == CUSTOM) && mState == HOLDING) {
++            builder.setNeutralButton(R.string.nice_charging_now,
++                    (dialog, which) -> request(CHARGE_NOW, -1));
++        }
++        mDialog = builder.show();
++        return true;
++    }
++
++    private void selectTime() {
++        int value = mMinutes >= 0 && mMinutes < 1440 ? mMinutes : 7 * 60;
++        TimePickerDialog dialog = new TimePickerDialog(mContext,
++                (view, hour, minute) -> request(CUSTOM, hour * 60 + minute),
++                value / 60, value % 60, DateFormat.is24HourFormat(mContext));
++        dialog.setTitle(R.string.nice_charging_custom);
++        mDialog = dialog;
++        dialog.show();
++    }
++}
