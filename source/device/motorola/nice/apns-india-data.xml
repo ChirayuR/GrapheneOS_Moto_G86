@@ -1,0 +1,5 @@
+  <!-- BSNL 404/39 and 404/65: in the public carrier table, missing in the public access point list. Values as in the other 22 BSNL regions. -->
+  <apn carrier="bsnlnet" carrier_id="1549" mcc="404" mnc="39" apn="bsnlnet" type="default,ia,supl" protocol="IPV4V6" roaming_protocol="IPV4V6" />
+  <apn carrier="bsnlmms" carrier_id="1549" mcc="404" mnc="39" apn="bsnlmms" mmsc="http://bsnlmmsc.in:8514" mmsproxy="10.210.10.11" mmsport="8080" type="mms" protocol="IPV4V6" roaming_protocol="IPV4V6" />
+  <apn carrier="bsnlnet" carrier_id="1549" mcc="404" mnc="65" apn="bsnlnet" type="default,ia,supl" protocol="IPV4V6" roaming_protocol="IPV4V6" />
+  <apn carrier="bsnlmms" carrier_id="1549" mcc="404" mnc="65" apn="bsnlmms" mmsc="http://bsnlmmsc.in:8514" mmsproxy="10.210.10.11" mmsport="8080" type="mms" protocol="IPV4V6" roaming_protocol="IPV4V6" />

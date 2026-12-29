@@ -1,0 +1,4 @@
+<resources>
+    <!-- Micrometres per pixel, stock nice 50-16 value. SystemUI sizes the fingerprint icon with it. -->
+    <item name="pixel_pitch" format="float" type="dimen">50.0</item>
+</resources>

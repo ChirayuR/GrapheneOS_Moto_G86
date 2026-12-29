@@ -1,0 +1,34 @@
+vintf_compatibility_matrix {
+    name: "compatibility_matrix.nice.xml",
+    system_ext_specific: true,
+    srcs: ["compatibility_matrix.nice.xml"],
+}
+
+// Public platform list plus the Indian entries it lacks.
+genrule {
+    name: "nice_apns",
+    srcs: [
+        ":sample_apns_conf",
+        "apns-india-data.xml",
+        "apns-india-ims.xml",
+    ],
+    out: ["apns-conf.xml"],
+    cmd: "(sed 's#</apns>##' $(location :sample_apns_conf) && cat $(location apns-india-data.xml) $(location apns-india-ims.xml) && echo '</apns>') > $(out)",
+}
+
+prebuilt_etc {
+    name: "nice-apns-conf.xml",
+    src: ":nice_apns",
+    filename: "apns-conf.xml",
+    product_specific: true,
+}
+
+// Imported byte for byte. Its dedicated app certificate stays separate from platform signing.
+android_app_import {
+    name: "NiceCamera",
+    product_specific: true,
+    apk: "NiceCamera.apk",
+    preprocessed: true,
+    optional_uses_libs: ["androidx.camera.extensions.impl"],
+    overrides: ["Camera"],
+}

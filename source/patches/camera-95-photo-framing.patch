@@ -1,0 +1,722 @@
+diff --git a/app/src/main/java/app/grapheneos/camera/CamConfig.kt b/app/src/main/java/app/grapheneos/camera/CamConfig.kt
+index 5a0b21b..8a5aeef 100644
+--- a/app/src/main/java/app/grapheneos/camera/CamConfig.kt
++++ b/app/src/main/java/app/grapheneos/camera/CamConfig.kt
+@@ -53,6 +53,7 @@ import androidx.camera.video.VideoCapture
+ import androidx.camera.video.internal.muxer.MediaMuxerImpl
+ import androidx.core.content.ContextCompat
+ import androidx.core.view.children
++import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LiveData
+ import androidx.lifecycle.Observer
+ import app.grapheneos.camera.analyzer.QRAnalyzer
+@@ -68,6 +69,7 @@ import app.grapheneos.camera.ui.showIgnoringShortEdgeMode
+ import app.grapheneos.camera.util.edit
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.google.zxing.BarcodeFormat
++import java.util.concurrent.CancellationException
+ import java.util.concurrent.ExecutionException
+ import java.util.concurrent.Executors
+ import kotlin.concurrent.thread
+@@ -188,6 +190,11 @@ class CamConfig(private val mActivity: MainActivity) {
+     companion object {
+         private const val TAG = "CamConfig"
+ 
++        // nice has one front lens. The stock AUTO_FOV_SWITCH is a crop, not a camera ID.
++        private const val SELFIE_WIDE = 1f
++        private const val SELFIE_STANDARD = 1.27f
++        private const val ZOOM_EPSILON = 0.005f
++
+         private const val PREVIEW_SNAP_DURATION = 200L
+         private const val PREVIEW_SL_OVERLAY_DUR = 200L
+ 
+@@ -270,8 +277,15 @@ class CamConfig(private val mActivity: MainActivity) {
+     private var zoomStateSource: LiveData<ZoomState>? = null
+ 
+     private val zoomStateObserver = Observer<ZoomState> {
++        val previous = zoomState
+         zoomState = it
+-        if (it.linearZoom != 0f || it.zoomRatio != 1f) {
++        val selfie = isSelfiePhoto()
++        if (selfie) {
++            updateSelfieFraming(it)
++        }
++        if (it.linearZoom != 0f || it.zoomRatio != 1f ||
++            (selfie && previous != null && previous.zoomRatio != it.zoomRatio)
++        ) {
+             mActivity.zoomBar.updateThumb()
+         }
+     }
+@@ -418,6 +432,96 @@ class CamConfig(private val mActivity: MainActivity) {
+ 
+     var lensFacing = DEFAULT_LENS_FACING
+ 
++    // Session state only. The standard selector remains authoritative for extensions,
++    // recording, QR, secure entry and external capture.
++    private var useUltrawide = false
++    private var bindGeneration = 0L
++
++    private fun separateUltrawide(): CameraSelector? {
++        if (mActivity.javaClass != MainActivity::class.java ||
++            currentMode != CameraMode.CAMERA || lensFacing != CameraSelector.LENS_FACING_BACK
++        ) return null
++        val provider = cameraProvider ?: return null
++        return try {
++            val rear = provider.availableCameraInfos.filter {
++                it.lensFacing == CameraSelector.LENS_FACING_BACK
++            }
++            // A logical camera already manages its physical lenses through zoom.
++            if (rear.size < 2 || rear.any { it.isLogicalMultiCameraSupported }) return null
++            val wide = rear.singleOrNull { info ->
++                val ratio = info.intrinsicZoomRatio
++                ratio > 0f && ratio < 1f
++            } ?: return null
++            wide.cameraSelector.takeIf { provider.hasCamera(it) }
++        } catch (e: IllegalArgumentException) {
++            Log.w(TAG, "Rear lens selection unavailable", e)
++            null
++        } catch (e: IllegalStateException) {
++            Log.w(TAG, "Camera provider unavailable", e)
++            null
++        }
++    }
++
++    private fun isSelfiePhoto(): Boolean =
++        Build.DEVICE == "nice" && mActivity.javaClass == MainActivity::class.java &&
++            currentMode == CameraMode.CAMERA && lensFacing == CameraSelector.LENS_FACING_FRONT &&
++            camera?.cameraInfo?.lensFacing == CameraSelector.LENS_FACING_FRONT
++
++    private fun supportsSelfiePresets(state: ZoomState): Boolean =
++        state.minZoomRatio == SELFIE_WIDE && state.maxZoomRatio >= SELFIE_STANDARD
++
++    private fun updateSelfieFraming(state: ZoomState) {
++        if (!supportsSelfiePresets(state)) {
++            mActivity.hideFraming()
++            return
++        }
++        // A manual pinch between presets should not highlight either one.
++        mActivity.showFraming(
++            lensFacing,
++            wide = kotlin.math.abs(state.zoomRatio - SELFIE_WIDE) < ZOOM_EPSILON,
++            standard = kotlin.math.abs(state.zoomRatio - SELFIE_STANDARD) < ZOOM_EPSILON
++        )
++    }
++
++    fun selectFraming(wide: Boolean) {
++        if (!boundCameraOpened || !mActivity.canSelectFraming()) return
++        if (lensFacing == CameraSelector.LENS_FACING_BACK) {
++            if (wide != useUltrawide) bindCamera(forced = true, requestedUltrawide = wide)
++            return
++        }
++
++        val state = zoomState ?: return
++        if (!isSelfiePhoto() || !supportsSelfiePresets(state)) return
++        val ratio = if (wide) SELFIE_WIDE else SELFIE_STANDARD
++        if (kotlin.math.abs(state.zoomRatio - ratio) < ZOOM_EPSILON) return
++        val control = camera?.cameraControl ?: return
++        val generation = bindGeneration
++        val change = control.setZoomRatio(ratio)
++        change.addListener({
++            if (generation != bindGeneration || !isSelfiePhoto() ||
++                mActivity.isDestroyed || mActivity.isFinishing
++            ) return@addListener
++            try {
++                change.get()
++            } catch (_: CancellationException) {
++                // A newer gesture superseded this request.
++            } catch (e: ExecutionException) {
++                if (e.cause !is androidx.camera.core.CameraControl.OperationCanceledException &&
++                    zoomState?.zoomRatio == ratio
++                ) {
++                    mActivity.showMessage(getString(R.string.selfie_framing_unavailable))
++                }
++            } catch (_: InterruptedException) {
++                Thread.currentThread().interrupt()
++            }
++        }, ContextCompat.getMainExecutor(mActivity))
++    }
++
++    private fun restoreMainLens() {
++        mActivity.showMessage(getString(R.string.ultrawide_unavailable))
++        bindCamera(forced = true, requestedUltrawide = false)
++    }
++
+     private var cameraSelector: CameraSelector = CameraSelector.Builder()
+         .requireLensFacing(DEFAULT_LENS_FACING)
+         .build()
+@@ -468,7 +572,7 @@ class CamConfig(private val mActivity: MainActivity) {
+             SettingValues.Default.FLASH_MODE
+         set(flashMode) {
+ 
+-            if (::modePref.isInitialized) {
++            if (::modePref.isInitialized && !useUltrawide) {
+                 modePref.edit {
+                     putInt(SettingValues.Key.FLASH_MODE, flashMode)
+                 }
+@@ -847,10 +951,15 @@ class CamConfig(private val mActivity: MainActivity) {
+             }
+         }
+ 
+-        flashMode = modePref.getInt(
+-            SettingValues.Key.FLASH_MODE,
+-            SettingValues.Default.FLASH_MODE
+-        )
++        if (useUltrawide) {
++            // Do not overwrite the main camera's saved flash choice.
++            mActivity.settingsDialog.updateFlashMode()
++        } else {
++            flashMode = modePref.getInt(
++                SettingValues.Key.FLASH_MODE,
++                SettingValues.Default.FLASH_MODE
++            )
++        }
+ 
+         // A stored "on" is written before a permission request resolves, and it outlives a later
+         // revocation, so it cannot be asserted on its own: doing so opened a permission dialog on
+@@ -1478,6 +1587,22 @@ class CamConfig(private val mActivity: MainActivity) {
+ 
+     private fun onCameraStateChanged(state: CameraState) {
+         when {
++            useUltrawide && (state.error?.code == CameraState.ERROR_STREAM_CONFIG ||
++                (!boundCameraOpened && state.error?.code == CameraState.ERROR_CAMERA_FATAL_ERROR)) -> {
++                // An observer can run synchronously during bind. Never re-enter it or
++                // override the user's next selection with a stale error.
++                val generation = bindGeneration
++                handler.post {
++                    if (bindGeneration == generation && useUltrawide &&
++                        mActivity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
++                        currentMode == CameraMode.CAMERA && lensFacing == CameraSelector.LENS_FACING_BACK &&
++                        cameraStateSource?.value?.error?.code == state.error?.code
++                    ) {
++                        restoreMainLens()
++                    }
++                }
++            }
++
+             state.type == CameraState.Type.OPEN -> boundCameraOpened = true
+ 
+             // Closed on purpose
+@@ -1549,8 +1674,12 @@ class CamConfig(private val mActivity: MainActivity) {
+     }
+ 
+     // Start the camera with latest hard configuration
+-    @SuppressLint("RestrictedApi")
+     fun startCamera(forced: Boolean = false) {
++        bindCamera(forced, requestedUltrawide = null)
++    }
++
++    @SuppressLint("RestrictedApi")
++    private fun bindCamera(forced: Boolean, requestedUltrawide: Boolean?) {
+         if ((!forced && camera != null) || cameraProvider == null) return
+ 
+         // CameraX retries the open until the camera service is back
+@@ -1576,12 +1705,20 @@ class CamConfig(private val mActivity: MainActivity) {
+ 
+         if (mActivity.isDestroyed || mActivity.isFinishing) return
+ 
++        val keepUltrawide = useUltrawide && currentMode == CameraMode.CAMERA &&
++            lensFacing == CameraSelector.LENS_FACING_BACK
++
+         // Test whether the current lens facing is supported by the current device
+         // If not then silently switch to the other lens facing
+         // (Snackbar/popup message can be shown before startCamera is called
+         // in specific cases of explicitly switching to another side or if
+         // the camera is expected)
+         if (!isLensFacingSupported(lensFacing)) {
++            // An explicit switch between rear lenses must never open the front camera.
++            if (requestedUltrawide != null || keepUltrawide) {
++                mActivity.showMessage(getString(R.string.rear_camera_unavailable))
++                return
++            }
+             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                 CameraSelector.LENS_FACING_FRONT
+             } else {
+@@ -1590,9 +1727,25 @@ class CamConfig(private val mActivity: MainActivity) {
+         }
+ 
+ 
+-        cameraSelector = CameraSelector.Builder()
+-            .requireLensFacing(lensFacing)
+-            .build()
++        // Keep the active lens, torch and return control intact if preflight failed.
++        val alternate = separateUltrawide()
++        if (requestedUltrawide == true && alternate == null) {
++            // The target disappeared during a gesture. Leave the main camera and torch alone.
++            mActivity.showMessage(getString(R.string.ultrawide_unavailable))
++            return
++        }
++        mActivity.hideFraming()
++        if (requestedUltrawide != null && isTorchOn) isTorchOn = false
++        useUltrawide = requestedUltrawide ?: keepUltrawide
++        if (useUltrawide && alternate == null) {
++            useUltrawide = false
++            mActivity.showMessage(getString(R.string.ultrawide_unavailable))
++        }
++        cameraSelector = if (useUltrawide && alternate != null) {
++            alternate
++        } else {
++            CameraSelector.Builder().requireLensFacing(lensFacing).build()
++        }
+ 
+         val builder = ImageCapture.Builder()
+ 
+@@ -1602,6 +1755,7 @@ class CamConfig(private val mActivity: MainActivity) {
+ 
+         mActivity.videoCapturer.abandonDeferredStart()
+ 
++        bindGeneration++
+         cameraStateSource?.removeObserver(cameraStateObserver)
+         cameraStateSource = null
+ 
+@@ -1761,7 +1915,13 @@ class CamConfig(private val mActivity: MainActivity) {
+ 
+                     it.setResolutionSelector(resolutionSelectorBuilder.build())
+ 
+-                    it.setFlashMode(flashMode)
++                    val initialFlash = when {
++                        useUltrawide -> ImageCapture.FLASH_MODE_OFF
++                        currentMode == CameraMode.CAMERA && requestedUltrawide != null ->
++                            modePref.getInt(SettingValues.Key.FLASH_MODE, SettingValues.Default.FLASH_MODE)
++                        else -> flashMode
++                    }
++                    it.setFlashMode(initialFlash)
+ 
+                     it.setJpegQuality(photoQuality)
+ 
+@@ -1922,6 +2082,14 @@ class CamConfig(private val mActivity: MainActivity) {
+                 sessionConfig
+             )
+         } catch (exception: RuntimeException) {
++            if (useUltrawide && (exception is IllegalArgumentException ||
++                        exception is UnsupportedOperationException)
++            ) {
++                // Only retry on the main lens, once. Never blacklist an extension for this.
++                Log.w(TAG, "Ultrawide photo session unavailable", exception)
++                restoreMainLens()
++                return
++            }
+             // A vendor extension can still fail to initialize at bind time even though the
+             // pre-flight probe in isExtensionUsable() passed. When one was applied, record the
+             // failure so the mode stops being offered, rather than letting the exception kill the
+@@ -1987,6 +2155,9 @@ class CamConfig(private val mActivity: MainActivity) {
+         camera?.cameraInfo?.exposureState?.let { mActivity.exposureBar.setExposureConfig(it) }
+ 
+         mActivity.settingsDialog.torchToggle.isChecked = false
++        if (alternate != null) {
++            mActivity.showFraming(lensFacing, wide = useUltrawide, standard = !useUltrawide)
++        }
+ 
+         // Focus camera on touch/tap
+         mActivity.previewView.setOnTouchListener(mActivity)
+diff --git a/app/src/main/java/app/grapheneos/camera/ui/PhotoFramingSwitch.kt b/app/src/main/java/app/grapheneos/camera/ui/PhotoFramingSwitch.kt
+new file mode 100644
+index 0000000..809ecb9
+--- /dev/null
++++ b/app/src/main/java/app/grapheneos/camera/ui/PhotoFramingSwitch.kt
+@@ -0,0 +1,62 @@
++package app.grapheneos.camera.ui
++
++import android.content.Context
++import android.util.AttributeSet
++import android.view.MotionEvent
++import android.view.View
++import android.view.ViewConfiguration
++import android.widget.LinearLayout
++import kotlin.math.abs
++
++/** Two independent buttons. A horizontal swipe invokes the same click as a tap. */
++class PhotoFramingSwitch(context: Context, attrs: AttributeSet) : LinearLayout(context, attrs) {
++    private val slop = ViewConfiguration.get(context).scaledTouchSlop
++    private var startX = 0f
++    private var origin: View? = null
++
++    private fun buttonAt(event: MotionEvent): View? {
++        if (event.y < 0 || event.y >= height) return null
++        for (i in 0 until childCount) {
++            val button = getChildAt(i)
++            if (event.x >= button.left && event.x < button.right) return button
++        }
++        return null
++    }
++
++    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                startX = event.x
++                origin = buttonAt(event)
++            }
++            MotionEvent.ACTION_POINTER_DOWN -> {
++                origin = null
++                return true
++            }
++            MotionEvent.ACTION_MOVE -> {
++                if (event.y < 0 || event.y >= height) {
++                    origin = null
++                    return true
++                }
++                if (abs(event.x - startX) > slop) return true
++            }
++            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> origin = null
++        }
++        return super.onInterceptTouchEvent(event)
++    }
++
++    override fun onTouchEvent(event: MotionEvent): Boolean {
++        when (event.actionMasked) {
++            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> origin = null
++            MotionEvent.ACTION_UP -> {
++                val start = origin
++                origin = null
++                val end = buttonAt(event)
++                if (start != null && end != null && start !== end && isShown && hasWindowFocus()) {
++                    end.performClick()
++                }
++            }
++        }
++        return true
++    }
++}
+diff --git a/app/src/main/java/app/grapheneos/camera/ui/activities/MainActivity.kt b/app/src/main/java/app/grapheneos/camera/ui/activities/MainActivity.kt
+index 658a5f7..7a42940 100644
+--- a/app/src/main/java/app/grapheneos/camera/ui/activities/MainActivity.kt
++++ b/app/src/main/java/app/grapheneos/camera/ui/activities/MainActivity.kt
+@@ -3,6 +3,7 @@ package app.grapheneos.camera.ui.activities
+ import android.Manifest
+ import android.animation.Animator
+ import android.annotation.SuppressLint
++import android.app.KeyguardManager
+ import android.content.ClipData
+ import android.content.ClipboardManager
+ import android.content.Context
+@@ -55,6 +56,7 @@ import androidx.annotation.DrawableRes
+ import androidx.annotation.StringRes
+ import androidx.appcompat.app.AlertDialog
+ import androidx.appcompat.app.AppCompatActivity
++import androidx.camera.core.CameraSelector
+ import androidx.camera.core.FocusMeteringAction
+ import androidx.camera.core.MeteringPointFactory
+ import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+@@ -117,6 +119,7 @@ import androidx.core.graphics.scale
+ import androidx.core.net.toUri
+ import androidx.core.view.isVisible
+ import androidx.core.graphics.createBitmap
++import androidx.lifecycle.Lifecycle
+ 
+ open class MainActivity : AppCompatActivity(),
+     OnTouchListener,
+@@ -705,8 +708,82 @@ open class MainActivity : AppCompatActivity(),
+         return super.onKeyDown(keyCode, event)
+     }
+ 
++    private var framingFacing: Int? = null
++    private var framingWindowUnlocked = false
++
++    // Countdown, shutter and preview transitions finish independently of camera binding.
++    // Keep this check local to the UI. Query keyguard only on resume, focus changes and taps.
++    private val framingPreDraw = ViewTreeObserver.OnPreDrawListener {
++        refreshFraming()
++        true
++    }
++
++    private fun isUnlocked(): Boolean {
++        val keyguard = getSystemService(KeyguardManager::class.java) ?: return false
++        return !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
++    }
++
++    private fun framingReady(): Boolean =
++        framingFacing == camConfig.lensFacing && javaClass == MainActivity::class.java &&
++            lifecycle.currentState == Lifecycle.State.RESUMED && hasWindowFocus() &&
++            !isFinishing && !isDestroyed && camConfig.currentMode == CameraMode.CAMERA &&
++            camConfig.canTakePicture &&
++            !camConfig.isVideoMode && !camConfig.isQRMode && !isQRDialogShowing &&
++            !transitionShown && !mainOverlay.isVisible && !settingsDialog.isShowing &&
++            !cdTimer.isRunning && !imageCapturer.isTakingPicture && !videoCapturer.isRecording &&
++            !scaleGestureDetector.isInProgress && captureButton.isShown && captureButton.isEnabled &&
++            tabLayout.isShown && tabLayout.selectedTab?.tag == CameraMode.CAMERA &&
++            previewView.previewStreamState.value == StreamState.STREAMING
++
++    fun canSelectFraming(): Boolean =
++        framingWindowUnlocked && framingReady() && isUnlocked() && hasCameraPermission()
++
++    private fun refreshFraming() {
++        val show = framingWindowUnlocked && framingReady()
++        if (binding.framingPanel.isVisible != show) {
++            binding.framingPanel.visibility = if (show) View.VISIBLE else View.INVISIBLE
++        }
++    }
++
++    fun hideFraming() {
++        framingFacing = null
++        refreshFraming()
++    }
++
++    fun showFraming(facing: Int, wide: Boolean, standard: Boolean) {
++        if (framingFacing != facing) {
++            val selfie = facing == CameraSelector.LENS_FACING_FRONT
++            binding.wideFraming.apply {
++                setImageResource(if (selfie) R.drawable.selfie_wide else R.drawable.ultrawide_lens)
++                contentDescription = getString(if (selfie) R.string.selfie_wide else R.string.ultrawide_lens)
++                tooltipText = contentDescription
++            }
++            binding.standardFraming.apply {
++                setImageResource(if (selfie) R.drawable.selfie_standard else R.drawable.main_lens)
++                contentDescription = getString(if (selfie) R.string.selfie_standard else R.string.main_lens)
++                tooltipText = contentDescription
++            }
++            framingFacing = facing
++        }
++        binding.wideFraming.isSelected = wide
++        binding.standardFraming.isSelected = standard
++        refreshFraming()
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (javaClass == MainActivity::class.java && ::binding.isInitialized) {
++            framingWindowUnlocked = hasFocus && isUnlocked()
++            refreshFraming()
++        }
++    }
++
+     override fun onResume() {
+         super.onResume()
++        if (javaClass == MainActivity::class.java) {
++            framingWindowUnlocked = hasWindowFocus() && isUnlocked()
++            rootView.viewTreeObserver.addOnPreDrawListener(framingPreDraw)
++        }
+         resumeOrientationSensor()
+         // Check camera permission again if the user switches back to the app (maybe
+         // after enabling/disabling the camera permission in Settings)
+@@ -745,6 +822,11 @@ open class MainActivity : AppCompatActivity(),
+         }
+ 
+     override fun onPause() {
++        if (javaClass == MainActivity::class.java) {
++            rootView.viewTreeObserver.removeOnPreDrawListener(framingPreDraw)
++            framingWindowUnlocked = false
++            refreshFraming()
++        }
+         super.onPause()
+ 
+         // Leaving a mode switch waiting on an animation that will never finish would strand the
+@@ -877,6 +959,8 @@ open class MainActivity : AppCompatActivity(),
+             it.startAnimation(rotate)
+             camConfig.toggleCameraSelector()
+         }
++        binding.wideFraming.setOnClickListener { camConfig.selectFraming(true) }
++        binding.standardFraming.setOnClickListener { camConfig.selectFraming(false) }
+         thirdCircle = binding.thirdCircle
+         thirdCircle.setOnClickListener {
+             resetAutoSleep()
+@@ -1500,6 +1584,8 @@ open class MainActivity : AppCompatActivity(),
+         // (Rotates back to 0 when the auto rotate gets toggled to off when the app
+         // is running)
+         rotateView(flipCameraCircle, iconRotation)
++        rotateView(binding.wideFraming, iconRotation)
++        rotateView(binding.standardFraming, iconRotation)
+         rotateView(cancelButtonView, iconRotation)
+         rotateView(thirdOption, iconRotation)
+ 
+diff --git a/app/src/main/res/color/rear_lens_icon.xml b/app/src/main/res/color/rear_lens_icon.xml
+new file mode 100644
+index 0000000..572c113
+--- /dev/null
++++ b/app/src/main/res/color/rear_lens_icon.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<selector xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:state_selected="true" android:color="#171717"/>
++    <item android:color="@android:color/white"/>
++</selector>
+diff --git a/app/src/main/res/drawable/main_lens.xml b/app/src/main/res/drawable/main_lens.xml
+new file mode 100644
+index 0000000..ee6b88c
+--- /dev/null
++++ b/app/src/main/res/drawable/main_lens.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="28dp"
++    android:height="28dp"
++    android:viewportWidth="28"
++    android:viewportHeight="28">
++    <path
++        android:strokeColor="@android:color/white"
++        android:strokeWidth="1.6"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M7,5 H2 V9 M21,5 H26 V9 M2,19 V23 H7 M21,23 H26 V19"/>
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,5 L8.5,13 H11 L7,19 H13 V22 H15 V19 H21 L17,13 H19.5 Z"/>
++</vector>
+diff --git a/app/src/main/res/drawable/rear_lens_choice.xml b/app/src/main/res/drawable/rear_lens_choice.xml
+new file mode 100644
+index 0000000..4acf384
+--- /dev/null
++++ b/app/src/main/res/drawable/rear_lens_choice.xml
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<inset xmlns:android="http://schemas.android.com/apk/res/android"
++    android:inset="4dp">
++    <selector>
++        <item android:state_selected="true">
++            <shape android:shape="oval">
++                <solid android:color="@android:color/white"/>
++            </shape>
++        </item>
++        <item android:state_pressed="true">
++            <shape android:shape="oval">
++                <solid android:color="#55FFFFFF"/>
++            </shape>
++        </item>
++        <item android:state_focused="true">
++            <shape android:shape="oval">
++                <stroke android:width="2dp" android:color="@android:color/white"/>
++            </shape>
++        </item>
++        <item android:drawable="@android:color/transparent"/>
++    </selector>
++</inset>
+diff --git a/app/src/main/res/drawable/rear_lens_panel.xml b/app/src/main/res/drawable/rear_lens_panel.xml
+new file mode 100644
+index 0000000..d11a55b
+--- /dev/null
++++ b/app/src/main/res/drawable/rear_lens_panel.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android">
++    <solid android:color="#E6222222"/>
++    <corners android:radius="24dp"/>
++</shape>
+diff --git a/app/src/main/res/drawable/selfie_standard.xml b/app/src/main/res/drawable/selfie_standard.xml
+new file mode 100644
+index 0000000..72842e0
+--- /dev/null
++++ b/app/src/main/res/drawable/selfie_standard.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="28dp"
++    android:height="28dp"
++    android:viewportWidth="28"
++    android:viewportHeight="28">
++    <path
++        android:strokeColor="@android:color/white"
++        android:strokeWidth="1.6"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M7,5 H2 V9 M21,5 H26 V9 M2,19 V23 H7 M21,23 H26 V19"/>
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,5.5 a4,4 0,1 0,0,8 a4,4 0,1 0,0,-8 Z M6,21 C6,13 22,13 22,21 V22 H6 Z"/>
++</vector>
+diff --git a/app/src/main/res/drawable/selfie_wide.xml b/app/src/main/res/drawable/selfie_wide.xml
+new file mode 100644
+index 0000000..5c961e9
+--- /dev/null
++++ b/app/src/main/res/drawable/selfie_wide.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="28dp"
++    android:height="28dp"
++    android:viewportWidth="28"
++    android:viewportHeight="28">
++    <path
++        android:strokeColor="@android:color/white"
++        android:strokeWidth="1.6"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M7,5 H2 V9 M21,5 H26 V9 M2,19 V23 H7 M21,23 H26 V19"/>
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,8 a3,3 0,1 0,0,6 a3,3 0,1 0,0,-6 Z M8.5,21 C8.5,14 19.5,14 19.5,21 Z M6.5,9 a2.5,2.5 0,1 0,0,5.0 a2.5,2.5 0,1 0,0,-5.0 Z M21.5,9 a2.5,2.5 0,1 0,0,5.0 a2.5,2.5 0,1 0,0,-5.0 Z M2,19 Q3,14 9,16 Q7.2,17.2 7,19 Z M26,19 Q25,14 19,16 Q20.8,17.2 21,19 Z"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ultrawide_lens.xml b/app/src/main/res/drawable/ultrawide_lens.xml
+new file mode 100644
+index 0000000..465f6a8
+--- /dev/null
++++ b/app/src/main/res/drawable/ultrawide_lens.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="28dp"
++    android:height="28dp"
++    android:viewportWidth="28"
++    android:viewportHeight="28">
++    <path
++        android:strokeColor="@android:color/white"
++        android:strokeWidth="1.6"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M7,5 H2 V9 M21,5 H26 V9 M2,19 V23 H7 M21,23 H26 V19"/>
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,8 L10.5,13.5 H12 L9.5,18 H13 V20 H15 V18 H18.5 L16,13.5 H17.5 Z M6,11 L2.5,17 H5 V19 H7 V17 H9.5 Z M22,11 L18.5,17 H21 V19 H23 V17 H25.5 Z"/>
++</vector>
+diff --git a/app/src/main/res/layout/activity_main.xml b/app/src/main/res/layout/activity_main.xml
+index a14a515..22aa18f 100644
+--- a/app/src/main/res/layout/activity_main.xml
++++ b/app/src/main/res/layout/activity_main.xml
+@@ -215,6 +215,43 @@
+ 
+         </LinearLayout>
+ 
++        <app.grapheneos.camera.ui.PhotoFramingSwitch
++            android:id="@+id/framing_panel"
++            android:layout_width="wrap_content"
++            android:layout_height="48dp"
++            android:layout_above="@id/three_buttons"
++            android:layout_centerHorizontal="true"
++            android:layout_marginBottom="32dp"
++            android:background="@drawable/rear_lens_panel"
++            android:orientation="horizontal"
++            android:visibility="invisible">
++
++            <androidx.appcompat.widget.AppCompatImageButton
++                android:id="@+id/wide_framing"
++                android:layout_width="48dp"
++                android:layout_height="48dp"
++                android:background="@drawable/rear_lens_choice"
++                android:contentDescription="@string/ultrawide_lens"
++                android:padding="10dp"
++                android:saveEnabled="false"
++                android:tooltipText="@string/ultrawide_lens"
++                app:srcCompat="@drawable/ultrawide_lens"
++                app:tint="@color/rear_lens_icon" />
++
++            <androidx.appcompat.widget.AppCompatImageButton
++                android:id="@+id/standard_framing"
++                android:layout_width="48dp"
++                android:layout_height="48dp"
++                android:background="@drawable/rear_lens_choice"
++                android:contentDescription="@string/main_lens"
++                android:padding="10dp"
++                android:saveEnabled="false"
++                android:tooltipText="@string/main_lens"
++                app:srcCompat="@drawable/main_lens"
++                app:tint="@color/rear_lens_icon" />
++
++        </app.grapheneos.camera.ui.PhotoFramingSwitch>
++
+         <LinearLayout
+             android:id="@+id/three_buttons"
+             android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 314fa7a..f220113 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -13,6 +13,12 @@
+     </string>
+ 
+     <string name="flip_camera">Flip Camera</string>
++    <string name="selfie_wide">Wide selfie</string>
++    <string name="selfie_standard">Standard selfie</string>
++    <string name="selfie_framing_unavailable">Selfie framing unavailable</string>
++    <string name="main_lens">Main</string>
++    <string name="ultrawide_lens">Ultrawide</string>
++    <string name="ultrawide_unavailable">Ultrawide camera unavailable</string>
+     <string name="loading_camera">Loading camera</string>
+     <string name="flash_mode">Flash Mode</string>
+     <string name="start_value_timer">00:00</string>
